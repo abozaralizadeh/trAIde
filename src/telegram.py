@@ -9,6 +9,8 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
+from .redact import redact
+
 from .config import AppConfig
 
 logger = logging.getLogger(__name__)
@@ -49,7 +51,7 @@ class TelegramNotifier:
       except queue.Empty:
         continue
       except Exception as exc:
-        logger.warning("Telegram worker error: %s", exc)
+        logger.warning("Telegram worker error: %s", redact(exc, (self.token,)))
 
   def _send_raw(self, text: str) -> None:
     url = TELEGRAM_API_URL.format(token=self.token)
@@ -71,7 +73,7 @@ class TelegramNotifier:
         if resp.status_code != 200:
           logger.warning("Telegram API error %d: %s", resp.status_code, resp.text[:200])
       except Exception as exc:
-        logger.warning("Telegram send failed: %s", exc)
+        logger.warning("Telegram send failed: %s", redact(exc, (self.token,)))   # the URL holds the token
 
   def send(self, text: str) -> None:
     """Enqueue a message for async sending. Drops if queue is full."""

@@ -770,6 +770,8 @@ OTLP export for Azure Monitor is supported via `OTEL_EXPORTER_OTLP_ENDPOINT` and
 
 Get real-time updates on your phone for every trading decision, order execution, and error.
 
+> **Secrets stay out of the logs.** Telegram puts the bot token inside every API URL, and a failed request used to print that URL into the log. Every log handler now scrubs each line (tracebacks included) for token-shaped strings and for every secret value in `.env` (`src/redact.py`). If a token ever did reach a log, revoke it in **@BotFather** (`/revoke`) and put the new one in `TELEGRAM_BOT_TOKEN`.
+
 ### 1. Create a Telegram bot
 1. Open Telegram and search for **@BotFather**.
 2. Send `/newbot` and follow the prompts to choose a name and username.

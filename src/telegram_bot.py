@@ -6,6 +6,8 @@ from typing import Callable
 
 import requests
 
+from .redact import redact
+
 from .config import AppConfig
 from .supervisor import run_supervisor_agent, _build_openai_client
 
@@ -52,7 +54,7 @@ class TelegramBotPoller:
         return []
       return data.get("result", [])
     except Exception as exc:
-      logger.warning("Telegram getUpdates failed: %s", exc)
+      logger.warning("Telegram getUpdates failed: %s", redact(exc, (self._token,)))   # the URL holds the token
       time.sleep(5)
       return []
 
@@ -93,7 +95,7 @@ class TelegramBotPoller:
       if resp.status_code != 200:
         logger.warning("Telegram sendMessage error %d: %s", resp.status_code, resp.text[:200])
     except Exception as exc:
-      logger.warning("Telegram send reply failed: %s", exc)
+      logger.warning("Telegram send reply failed: %s", redact(exc, (self._token,)))
 
 
 def start_telegram_bot(cfg: AppConfig) -> None:

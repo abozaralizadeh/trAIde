@@ -16,6 +16,7 @@ logging.basicConfig(
 )
 
 from .config import load_config
+from .redact import install_log_redaction
 from .main import trading_loop
 
 logger = logging.getLogger(__name__)
@@ -30,6 +31,8 @@ if cfg.supervisor.log_file:
   )
   _fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
   logging.getLogger().addHandler(_fh)
+# journald (stdout via gunicorn) and the log file both scrub secrets from every line (src/redact.py).
+install_log_redaction()
 
 _started = False
 _lock = threading.Lock()

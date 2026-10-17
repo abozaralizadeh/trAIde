@@ -19,6 +19,7 @@ from .agent import (
   _to_futures_symbol,
 )
 from .analytics import flow_reading_max_age_sec, market_state, taker_flow_summary
+from .redact import install_log_redaction
 from .config import load_config
 from .dashboard_publisher import DashboardPublisher
 from .edge import gate_scoreboard_from_store, gate_scoreboard_log_line, gate_state_cells, probe_cost_pct
@@ -2717,6 +2718,9 @@ def main() -> None:
     )
     fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     logging.getLogger().addHandler(fh)
+  # Every handler scrubs secrets (Telegram token, env keys) from each finished line — after load_config, so
+  # the .env values are known (src/redact.py; the bot token reached the system log on 2026-10-17).
+  install_log_redaction()
 
   if cfg.supervisor.enabled and cfg.telegram.enabled:
     from .telegram_bot import start_telegram_bot
