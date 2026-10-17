@@ -754,6 +754,53 @@ def _stderr(vals: List[float]) -> float:
   return math.sqrt(var / n)
 
 
+def recency_half_life_sec(ts: List[float], min_samples: int, recency: Any) -> float | None:
+  """The half-life a scoreboard row's observations decay with, or None (no decay — every call counts alike).
+
+  ``recency`` None/0 = off; a number = that half-life in seconds; ``"auto"`` = SELF-TUNED per row: the time
+  this row took to collect its newest ``min_samples`` observations — one verdict's worth of evidence. A busy
+  playbook (a rally: many calls an hour) gets a short half-life and re-learns fast; a quiet one keeps a long
+  memory. No constant to tune and nothing tuned on one regime; with fewer than ``min_samples`` calls there is
+  no verdict to protect, so no decay."""
+  if not recency:
+    return None
+  if recency != "auto":
+    try:
+      hl = float(recency)
+    except (TypeError, ValueError):
+      return None
+    return hl if hl > 0 and math.isfinite(hl) else None
+  k = max(2, int(min_samples))
+  if len(ts) < k:
+    return None
+  newest = sorted(ts, reverse=True)
+  span = float(newest[0] - newest[k - 1])
+  return span if span > 0 else None
+
+
+def _weighted_stats(vals: List[float], ts: List[float] | None, half_life: float | None) -> tuple:
+  """(mean, standard error, effective n, hit rate) of a row's observations, recency-weighted.
+
+  Weight = 0.5 ** (age / half_life), age from the row's NEWEST call (scaling all weights changes nothing).
+  The error uses the effective sample size (Kish: (sum w)^2 / sum w^2) and the reliability-weighted variance,
+  so a handful of fresh calls can never look like a big sample. With no half-life — or equal weights — it is
+  exactly the plain mean / ``_stderr`` / n, number for number."""
+  n = len(vals)
+  if not half_life or not ts or len(ts) != n or n < 2:
+    mean = sum(vals) / n
+    return mean, _stderr(vals), float(n), sum(1 for v in vals if v > 0) / n
+  t_ref = max(ts)
+  w = [0.5 ** ((t_ref - t) / half_life) for t in ts]
+  sw, sw2 = sum(w), sum(x * x for x in w)
+  mean = sum(wi * v for wi, v in zip(w, vals)) / sw
+  n_eff = sw * sw / sw2
+  denom = sw - sw2 / sw
+  var = (sum(wi * (v - mean) ** 2 for wi, v in zip(w, vals)) / denom) if denom > 0 else 0.0
+  se = math.sqrt(var / n_eff) if n_eff > 0 else 0.0
+  hit = sum(wi for wi, v in zip(w, vals) if v > 0) / sw
+  return mean, se, n_eff, hit
+
+
 def _carry_credit_unknown(ctx: Dict[str, Any], probe: Dict[str, Any], horizon: Any) -> bool:
   """True when a funding_carry row's funding credit at ``horizon`` is recorded as UNKNOWN (``f{h}``
   present and None — memory.settle_signal_probes writes that on a failed lookup and backfills it).
@@ -1102,15 +1149,19 @@ def breadth_bucket(value: float | None, cuts: tuple | None) -> str:
   return "mid"
 
 
-def _scored_row(vals: List[float], cost_pct: float, min_samples: int) -> Dict[str, Any]:
-  """One scoreboard row (a family, or one side of a family) from its de-overlapped signed returns."""
-  mean = sum(vals) / len(vals)
-  se = _stderr(vals)
+def _scored_row(vals: List[float], cost_pct: float, min_samples: int, ts: List[float] | None = None,
+                recency: Any = None) -> Dict[str, Any]:
+  """One scoreboard row (a family, or one side of a family) from its de-overlapped signed returns.
+
+  ``ts``/``recency``: optional recency weighting (``recency_half_life_sec``); off, the row is unchanged."""
+  hl = recency_half_life_sec(ts or [], min_samples, recency)
+  mean, se, n_eff, hit = _weighted_stats(vals, ts, hl)
   net = mean - cost_pct
   return {
     "n": len(vals),
+    **({"recencyHalfLifeH": round(hl / 3600.0, 1), "nEff": round(n_eff, 1)} if hl else {}),
     "mean_pct": round(mean * 100, 4),
-    "hit_rate": round(sum(1 for v in vals if v > 0) / len(vals), 3),
+    "hit_rate": round(hit, 3),
     # Standard error of THIS row's own mean. Without it a caller cannot tell a real shortfall from a
     # rounding wobble, and the stand-aside chatters: on 2026-09-04 continuation sat at net -0.03% with
     # an SE of ~0.30%, flipped verdict between polls, and a WIF long went in at FULL size (family
@@ -1126,7 +1177,8 @@ def _scored_row(vals: List[float], cost_pct: float, min_samples: int) -> Dict[st
 
 
 def _mixed_row(vals_by_h: Dict[int, List[float]], weights: Dict[int, float], cost_pct: float,
-               min_samples: int) -> Dict[str, Any] | None:
+               min_samples: int, ts_by_h: Dict[int, List[float]] | None = None,
+               recency: Any = None) -> Dict[str, Any] | None:
   """A scoreboard row over a holding-time MIX of horizons, or None if a weighted horizon has no data.
 
   Each horizon keeps its own de-overlapped sample (exactly what a single-horizon row would use), and
@@ -1141,6 +1193,8 @@ def _mixed_row(vals_by_h: Dict[int, List[float]], weights: Dict[int, float], cos
     return None
   mean = se = hit = 0.0
   n = None
+  hls: List[float] = []
+  n_effs: List[float] = []
   for h, w in weights.items():
     if w <= 0:
       continue
@@ -1148,13 +1202,20 @@ def _mixed_row(vals_by_h: Dict[int, List[float]], weights: Dict[int, float], cos
     if not vals:
       return None
     frac = w / total_w
-    mean += frac * (sum(vals) / len(vals))
-    se += frac * _stderr(vals)
-    hit += frac * (sum(1 for v in vals if v > 0) / len(vals))
+    leg_ts = (ts_by_h or {}).get(h)
+    hl = recency_half_life_sec(leg_ts or [], min_samples, recency)     # each leg decays on its OWN clock
+    leg_mean, leg_se, leg_n_eff, leg_hit = _weighted_stats(vals, leg_ts, hl)
+    mean += frac * leg_mean
+    se += frac * leg_se
+    hit += frac * leg_hit
     n = len(vals) if n is None else min(n, len(vals))
+    if hl:
+      hls.append(hl)
+      n_effs.append(leg_n_eff)
   net = mean - cost_pct
   return {
     "n": int(n or 0),
+    **({"recencyHalfLifeH": round(min(hls) / 3600.0, 1), "nEff": round(min(n_effs), 1)} if hls else {}),
     "mean_pct": round(mean * 100, 4),
     "hit_rate": round(hit, 3),
     "stderr_pct": round(se * 100, 4),
@@ -1178,6 +1239,7 @@ def signal_edge_stats(
   family_horizons: Dict[str, int] | None = None,
   market_state_split: bool = False,
   family_horizon_weights: Dict[str, Dict[int, float]] | None = None,
+  recency: Any = None,
 ) -> Dict[str, Any]:
   """Does the agent's DIRECTION CALL predict? The one question that decides profitability.
 
@@ -1244,6 +1306,9 @@ def signal_edge_stats(
   by_h: Dict[str, List[float]] = {}
   by_fam: Dict[str, List[float]] = {}
   by_fam_side: Dict[str, Dict[str, List[float]]] = {}
+  # Call times beside the values (same order), for the optional recency weighting of family rows.
+  by_fam_t: Dict[str, List[float]] = {}
+  by_fam_side_t: Dict[str, Dict[str, List[float]]] = {}
   by_state: List[tuple] = []           # (breadth24 or None, signed) at each call's family horizon
   fam_h = {str(k).strip().lower(): int(v) for k, v in (family_horizons or {}).items() if v}
   fam_w = {
@@ -1252,12 +1317,14 @@ def signal_edge_stats(
   }
   fam_w = {k: v for k, v in fam_w.items() if v}
 
-  def _add_family_obs(fam: str, ctx: Dict[str, Any], signed: float) -> None:
+  def _add_family_obs(fam: str, ctx: Dict[str, Any], signed: float, ts: float) -> None:
     by_fam.setdefault(fam, []).append(signed)
+    by_fam_t.setdefault(fam, []).append(ts)
     # The side split is taken AFTER the de-overlap, from the very same observations, so the two
     # sides always sum to the pooled row and the de-overlap rule keeps living in one place.
     side = str(ctx.get("positionSide") or "").lower()
     by_fam_side.setdefault(fam, {}).setdefault(side, []).append(signed)
+    by_fam_side_t.setdefault(fam, {}).setdefault(side, []).append(ts)
     if market_state_split:
       by_state.append((market_breadth(ctx.get("marketState")), signed))
 
@@ -1265,7 +1332,10 @@ def signal_edge_stats(
   # per side); its rows are mixed from those samples below (see _mixed_row).
   mix_fam: Dict[str, Dict[int, List[float]]] = {}
   mix_side: Dict[str, Dict[str, Dict[int, List[float]]]] = {}
+  mix_fam_t: Dict[str, Dict[int, List[float]]] = {}
+  mix_side_t: Dict[str, Dict[str, Dict[int, List[float]]]] = {}
   for _row, ctx, horizon, signed in _probe_observations(probes, horizons_min):
+    _ts = float(_row.get("ts") or 0)
     by_h.setdefault(f"{horizon}m", []).append(signed)
     # Family scoring uses ONE horizon PER FAMILY so a setup is never counted twice with different
     # holding periods — that horizon being the family's own, not a single one shared by all. A family
@@ -1277,12 +1347,14 @@ def signal_edge_stats(
         side = str(ctx.get("positionSide") or "").lower()
         mix_fam.setdefault(fam, {}).setdefault(horizon, []).append(signed)
         mix_side.setdefault(fam, {}).setdefault(side, {}).setdefault(horizon, []).append(signed)
+        mix_fam_t.setdefault(fam, {}).setdefault(horizon, []).append(_ts)
+        mix_side_t.setdefault(fam, {}).setdefault(side, {}).setdefault(horizon, []).append(_ts)
         # The report-only market-state split reads the mix's heaviest horizon.
         if market_state_split and horizon == max(weights, key=lambda h: (weights[h], h)):
           by_state.append((market_breadth(ctx.get("marketState")), signed))
       continue
     if horizon == int(fam_h.get(fam, family_horizon_min)):
-      _add_family_obs(fam, ctx, signed)
+      _add_family_obs(fam, ctx, signed, _ts)
   if market_state_split:
     cuts = breadth_terciles([b for b, _ in by_state if b is not None])
     grouped: Dict[str, List[float]] = {k: [] for k in MARKET_STATE_BUCKETS}
@@ -1303,15 +1375,18 @@ def signal_edge_stats(
         for k, v in grouped.items()
       },
     }
-  mixed_fam = {fam: _mixed_row(legs, fam_w[fam], cost_pct, min_samples) for fam, legs in mix_fam.items()}
+  mixed_fam = {fam: _mixed_row(legs, fam_w[fam], cost_pct, min_samples, mix_fam_t.get(fam), recency)
+               for fam, legs in mix_fam.items()}
   mixed_fam = {fam: row for fam, row in mixed_fam.items() if row is not None}
   mixed_side = {
     fam: {side: row for side, legs in sorted(sides.items())
-          if (row := _mixed_row(legs, fam_w[fam], cost_pct, min_samples)) is not None}
+          if (row := _mixed_row(legs, fam_w[fam], cost_pct, min_samples,
+                                (mix_side_t.get(fam) or {}).get(side), recency)) is not None}
     for fam, sides in mix_side.items()
   }
   if by_fam or mixed_fam:
-    out["by_family"] = {fam: _scored_row(vals, cost_pct, min_samples) for fam, vals in by_fam.items()}
+    out["by_family"] = {fam: _scored_row(vals, cost_pct, min_samples, by_fam_t.get(fam), recency)
+                        for fam, vals in by_fam.items()}
     out["by_family"].update(mixed_fam)
     # Each playbook split by SIDE at the family's own horizon. The Kelly stake is a bet on a side, and
     # a pooled row lets one side's record size the other: on 2026-09-24 continuation's 'edge' was
@@ -1319,7 +1394,8 @@ def signal_edge_stats(
     # shorts were sized on the longs' record. The stake path judges a side on its own row once that
     # row has a real sample (see family_evidence_row); the pooled row above is left exactly as it was.
     out["by_family_side"] = {
-      fam: {side: _scored_row(vals, cost_pct, min_samples) for side, vals in sorted(sides.items())}
+      fam: {side: _scored_row(vals, cost_pct, min_samples, (by_fam_side_t.get(fam) or {}).get(side), recency)
+            for side, vals in sorted(sides.items())}
       for fam, sides in by_fam_side.items()
     }
     out["by_family_side"].update({fam: sides for fam, sides in mixed_side.items() if sides})

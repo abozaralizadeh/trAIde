@@ -2216,3 +2216,52 @@ def test_every_verdict_path_scores_families_on_the_holding_time_mix():
   assert "family_horizon_weights=_fam_weights" in agent_src
   assert "family_horizon_weights=safe_family_horizon_weights(memory)" in inspect.getsource(dash_mod)
   assert "family_horizon_weights=safe_family_horizon_weights(memory)" in inspect.getsource(sup_mod)
+
+
+# ── recency weighting: built and tested Oct 17 2026, OFF in every verdict path ───────────────────────
+def _rprobe(ts, ret240, side="long", fam="fade_extreme", sym=None):
+  base = 100.0
+  return {"symbol": sym or f"R{ts}-USDT", "ts": ts, "entryContext": {
+    "positionSide": side, "setupFamily": fam, "marketPriceAtSignal": base, "priceSource": "futures_mark",
+    "signalProbe": {"m240": base * (1 + (ret240 if side == "long" else -ret240))}}}
+
+
+def test_recency_off_and_equal_weights_reproduce_the_plain_row_exactly():
+  from src.edge import _weighted_stats, _stderr, signal_edge_stats
+  vals = [0.01, -0.004, 0.02, 0.003, -0.01, 0.007]
+  mean, se, n_eff, _ = _weighted_stats(vals, [1000.0] * 6, 3600.0)          # same age -> equal weights
+  assert mean == pytest.approx(sum(vals) / 6) and se == pytest.approx(_stderr(vals)) and n_eff == pytest.approx(6)
+  probes = [_rprobe(1_000_000 + i * 20_000, 0.01 if i % 3 else -0.01) for i in range(30)]
+  plain = signal_edge_stats(probes, cost_pct=0.0014, family_horizon_weights={"fade_extreme": {240: 1.0}})
+  off = signal_edge_stats(probes, cost_pct=0.0014, family_horizon_weights={"fade_extreme": {240: 1.0}}, recency=None)
+  assert plain["by_family_side"] == off["by_family_side"]
+
+
+def test_recency_weights_the_newest_calls_and_reports_its_effective_sample():
+  from src.edge import signal_edge_stats
+  old = [_rprobe(1_000_000 + i * 20_000, -0.01) for i in range(25)]
+  new = [_rprobe(2_000_000 + i * 20_000, +0.012) for i in range(10)]
+  w = {"fade_extreme": {240: 1.0}}
+  plain = signal_edge_stats(old + new, cost_pct=0.0014, family_horizon_weights=w)["by_family_side"]["fade_extreme"]["long"]
+  fast = signal_edge_stats(old + new, cost_pct=0.0014, family_horizon_weights=w,
+                           recency=2 * 86400)["by_family_side"]["fade_extreme"]["long"]
+  assert plain["mean_pct"] < 0 < fast["mean_pct"]                       # the recent run dominates the decayed row
+  assert fast["nEff"] < fast["n"] == plain["n"] == 35 and fast["recencyHalfLifeH"] == 48.0
+
+
+def test_auto_half_life_is_the_time_the_row_took_to_collect_one_verdicts_worth_of_calls():
+  from src.edge import recency_half_life_sec
+  ts = [1000.0 + 600 * i for i in range(30)]                             # a call every 10 min
+  assert recency_half_life_sec(ts, 20, "auto") == pytest.approx(19 * 600)
+  assert recency_half_life_sec(ts[:10], 20, "auto") is None                # no verdict yet -> no decay
+  assert recency_half_life_sec(ts, 20, None) is None and recency_half_life_sec(ts, 20, 3600) == 3600
+
+
+def test_no_verdict_path_switches_recency_on():
+  """Oct 17 2026: replayed on 3 weeks of real chop it benched fades/carry (+56.4% -> +51.4% auto, +13.0% at a 4d
+  half-life) and rejoined a Sep-style rally only ~11h sooner. It stays an off-by-default tool until a re-test
+  across more than one rally says otherwise."""
+  import inspect
+  import src.agent as agent_mod, src.dashboard_publisher as dash_mod, src.supervisor as sup_mod, src.jev as jev_mod
+  for mod in (agent_mod, dash_mod, sup_mod, jev_mod):
+    assert "recency=" not in inspect.getsource(mod), mod.__name__
