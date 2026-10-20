@@ -1,0 +1,25 @@
+{
+  "items": [
+    {
+      "id": "cover",
+      "photo": "cover-master.jpg",
+      "out": "../00-cover.jpg",
+      "width": 1024,
+      "height": 576,
+      "side": "left",
+      "blockWidth": "44%",
+      "dark": true,
+      "fontWeight": 750,
+      "colors": {
+        "text": "#F5F7FA",
+        "muted": "#C9D1DC",
+        "accent": "#6FA8EE",
+        "credit": "#9AA4B2"
+      },
+      "kicker": "A System One AI, real money",
+      "headline": "17 days with Jev",
+      "body": "A sub-second classifier traded next to an LLM: same data, same safety rules, real money.",
+      "credit": "AI-generated image"
+    }
+  ]
+}

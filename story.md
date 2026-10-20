@@ -6,6 +6,7 @@ blog posts and social posts. Keep entries short and dated; put numbers in, they 
 - Dashboard (live): https://sandboxes.live/traide
 - Code: https://github.com/abozaralizadeh/trAIde
 - Posts: `medium_post.md` (Sep 2026 — "I Gave an AI $70 and My Exchange Keys")
+- Posts: `medium_jev_post.md` (Oct 2026 — "17 Days with Jev: I Put a Sub-Second "System One" AI on a Real Trading Account" — Medium draft created Oct 18), images in `docs/story/jev/` (charts regenerate from `docs/story/jev/src/charts.py`)
 
 ## Screenshots to capture (for posts)
 
@@ -18,7 +19,7 @@ Save under `docs/story/` and link here. Dashboard discloses % and R only — nev
 - [ ] A "recently closed" card where a tiny win precedes a big move (AAVE / NEAR, Sep 2)
 - [ ] Telegram supervisor chat
 - [x] Dual run panel — preview with SAMPLE data, pre-launch: `docs/story/2026-09-30-dual-run-panel-preview.png`
-- [ ] Dual run panel with real data after a week of `JEV_MODE=shadow` (LLM vs Jev, same window)
+- [x] Dual run panel with real data ("Jev vs Luna", Oct 18): `docs/story/jev/10-dashboard-jev-vs-luna.png`
 
 ## Timeline
 
@@ -82,6 +83,7 @@ Save under `docs/story/` and link here. Dashboard discloses % and R only — nev
 | Oct 17 | "Would the old model make us rich again?" The raw record says yes: gpt-5.6-luna +21R, gpt-6-luna −2.4R. Scored the fair way — each trade against what the average coin did over the same 4 hours — the two models pick about equally (rally: +1.4% vs +0.6% above the average coin; chop: −0.5% vs +0.1%). The gap was the market. Two more myths tested on 7 weeks of 15-minute prices: fading every stretched coin automatically LOSES (−0.05R a trade in chop, −0.29R in the rally), so the fade profit is the model choosing which ones; and neither the fade nor the carry exits are leaving money behind. | models equal once the market is removed; mechanical fades −0.05R/trade |
 | Oct 17 (pm) | Built the "rejoin rallies faster" fix, then tested it before switching it on, and it failed. Making the scorekeeping trust recent calls more did get the bot back into a September-style rally sooner, but only ~11 hours sooner, and in the three weeks of choppy market it replayed it kept benching the fades just after a bad call or two and missing the good ones that followed: +56% for today's rule vs +51% at best, and +8% to +13% for the faster versions. It would have benched the one playbook that's winning right now. Kept in the code, switched off, with the numbers written down. | staked-call sum: today +56.4% vs recency +51.4% / +13.0%; rally rejoin only ~11h sooner |
 | Oct 17 (night) | The owner spotted the Telegram bot token in the system log. Telegram puts the token inside every API URL, and when a request failed the HTTP library wrote that URL into its error, which the bot logged as-is: 8 lines in one log file. Fixed at the root, not at the two call sites: every log handler now scrubs each finished line, traceback included, for anything token-shaped and for every secret value in the environment. The first version of the token pattern would have missed the exact case that leaked (a word boundary never matches between 'bot' and the digits); a test caught it. | 8 leaked lines; 0 after the fix |
+| Oct 18 | Wrote up the Jev experiment for Medium, 17 days of real data (Sep 30 – Oct 17). Neither trader proved an edge (Jev 15 trades −4.5R / −1.78% of the account, Luna 49 trades −1.2R / −0.75%). Three findings carry the post: Jev's confidence ran backwards (calls at ≥ 0.95 right 32% of the time after 4h, under 0.70 right 57%; rank correlation −0.17, t −2.2), the two traders were an echo (same side on 112 of 117 shared calls, and those were right only 44%), and the option order alone moved a quarter of Jev's answers by 0.10 or more. The shared safety rules are why it was cheap: one Oct 17 morning, 357 answers, 0 orders. | confidence ρ −0.17; agreement 96%; avg win +0.27R vs avg loss −0.95R; ~$0.0002 per Jev call |
 | Sep 28 (night) | "Where is the leverage?" The public dashboard never showed it. Now every position and order carries its leverage, and a new tile shows the whole book's real exposure as a multiple of the account, next to the number that actually decides how hard the bot bets: risk per trade. The lesson for the post: on this bot leverage is only how much margin gets posted; the bet size comes from the stop distance and a fixed slice of the account, so turning up leverage changes nothing until you turn up the risk. | risk 0.75%/trade; 3x leverage cap |
 
 ## Where it stands (Sep 28, 2026)
