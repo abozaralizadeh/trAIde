@@ -1703,6 +1703,10 @@ async def trading_loop(
   setup_tracing(cfg)
   ls_client = setup_lstracing(cfg)
   azure_client = _build_openai_client(cfg)
+  # The judge (src/judge.py): built once, handed to every run. It holds config only (each call opens its own
+  # HTTP client inside that run's event loop). None when JUDGE_MODE=off or it has no endpoint/key/model.
+  from .judge import build as _build_judge
+  judge = _build_judge(cfg)
   # Azure client is for inference only; tracing uses platform key via set_tracing_export_api_key in setup_tracing.
   set_default_openai_client(azure_client, use_for_tracing=False)
   kucoin = KucoinClient(cfg)
@@ -1828,6 +1832,11 @@ async def trading_loop(
     logger.info(startup_line(cfg))
   except Exception as exc:
     logger.warning("JEV DUAL RUN: status unavailable (%s)", exc)
+  try:
+    from .judge import startup_line as _judge_startup_line
+    logger.info(_judge_startup_line(cfg))
+  except Exception as exc:
+    logger.warning("JUDGE: status unavailable (%s)", exc)
   while not stop_event.is_set():
     try:
       snapshot = build_snapshot(cfg, kucoin, kucoin_futures, memory)
@@ -2047,7 +2056,12 @@ async def trading_loop(
             + str(result.get("narrative") or "")
           )
         made_move = _agent_made_a_move(result)
-        if agent_task_event_ids or snapshot.futures_positions:
+        # A run that triage skipped (src/judge.py, JUDGE_MODE=live) made no decision either way, so it moves
+        # neither the flat backoff nor the forced-research count.
+        triage_skipped = bool(result.get("triageSkipped"))
+        if triage_skipped:
+          pass
+        elif agent_task_event_ids or snapshot.futures_positions:
           unproductive_runs = 0
         elif made_move:
           # A submitted order is useful progress but not proof of edge until it fills.
@@ -2068,7 +2082,8 @@ async def trading_loop(
         logger.info("--- Agent Decision Narrative ---\n%s", result.get("narrative", ""))
         if result.get("decisions"):
           logger.info("--- Decisions ---\n%s", "\n".join(f"- {d}" for d in result["decisions"]))
-        notifier.notify_agent_run(agent_task_triggers or ["background_run"], result)
+        if not triage_skipped:
+          notifier.notify_agent_run(agent_task_triggers or ["background_run"], result)
 
         acknowledged = memory.acknowledge_agent_events(agent_task_event_ids)
         for event in acknowledged:
@@ -2086,7 +2101,9 @@ async def trading_loop(
                            _still, _CALENDAR_RETRY_SEC / 3600)
           else:
             logger.info("MACRO CALENDAR: refreshed (%d events stored).", len(_cal_after["events"]))
-        if agent_task_forced_research:
+        if triage_skipped:
+          pass
+        elif agent_task_forced_research:
           consecutive_no_trade_runs = 0
           force_research = False
           last_forced_research_ts = time.time()
@@ -2674,6 +2691,9 @@ async def trading_loop(
         # Cache-only reader of the hourly market state: shown to the model as plain numbers and stamped
         # on each entry and probe. Never fetches.
         market_state=_market_state.current,
+        # The judge's second opinion on each call, and run triage, which reads why this run is happening.
+        judge=judge,
+        triggers=list(agent_triggers),
       ))
     else:
       idle_polls += 1

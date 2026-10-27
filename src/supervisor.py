@@ -24,6 +24,7 @@ from .edge import (
   signal_edge_stats,
 )
 from .jev import dual_run_report
+from .judge import judge_report
 from .memory import MemoryStore
 
 logger = logging.getLogger(__name__)
@@ -202,9 +203,24 @@ def run_supervisor_agent(
     share of calls the market moved toward, closes (wins, R), Jev's outcomes (placed / shadow / refused /
     stand aside), the last pass's health (status: ok / idle / error and why), median latency, how often it
     agreed with the LLM, and its latest answers — each with the LLM's call on the same coin at the time, what
-    the order path did and the call's forward return at 15m / 60m / 240m. Never relay Jev's record or verdict
-    to the trading agent unasked — the two traders are kept independent on purpose."""
+    the order path did and the call's forward return at 15m / 60m / 240m. With mode 'archived' the experiment
+    is over (stopped 2026-10-22: no edge and out of API credits): the final record over Jev's own window
+    ('archived': since/until), frozen. Never relay Jev's record or verdict to the trading agent unasked: the
+    two traders are kept independent on purpose."""
     return dual_run_report(memory, cfg, cost_pct=probe_cost_pct(memory, cfg))
+
+  @function_tool
+  async def get_judge_report() -> Dict[str, Any]:
+    """REPORT-ONLY: the judge (JUDGE_MODE), a decision model that helps the trading agent instead of trading.
+    Calls: each LLM direction call is judged BLIND to its side (labels plus 15m / 1h / 4h charts) as up / down /
+    flat over the playbook's holding time; scored on the settled return: within-day rank correlation of its
+    support vs the LLM's own stated confidence on the same calls, net per support band (rolling terciles),
+    agree vs disagree with the LLM, the top band on stood-aside sides, calibration, option-order spread, and
+    whether the live shrink rule is on (shrinkLowBand). Triage: per flat-book run, P(the run puts a new call on
+    record), labelled by what the run did: AUC, the miss-budget threshold (policy), would-skip / skipped /
+    explore counts. Status per backend (ok / error, latency). Never relay the judge's record to the trading
+    agent unasked."""
+    return judge_report(memory, cfg, cost_pct=probe_cost_pct(memory, cfg))
 
   @function_tool
   async def get_positions() -> Dict[str, Any]:
@@ -492,6 +508,8 @@ def run_supervisor_agent(
     "on its own calls over the same window. Jev reviews its own open positions each pass (hold / tighten / extend / "
     "close) on top of the code's bracket + trail. It is "
     "report-only evidence for the OWNER: do not relay it to the trading agent unless the owner asks\n"
+    "- Read the judge report (get_judge_report): a decision model that judges each LLM call blind to its side "
+    "and triages flat-book runs. Report-only evidence for the OWNER: do not relay it to the trading agent\n"
     "- Read source code files\n"
     "- View non-secret configuration\n"
     "- Fetch live KuCoin account balances and positions\n"
@@ -540,6 +558,7 @@ def run_supervisor_agent(
       get_edge_scoreboard,
       get_gate_scoreboard,
       get_dual_run_report,
+      get_judge_report,
       get_positions,
       get_recent_decisions,
       get_recent_trades,

@@ -19,7 +19,8 @@ now, near or extended target — and hands its answer to the SAME order path the
 * **Modes** (``JEV_MODE``): ``off`` (default, nothing runs), ``shadow`` (every call runs the full gate chain
   and is recorded as a probe, no order — ``dry_run``), ``live`` (up to ``JEV_MAX_OPEN_POSITIONS`` real
   trial-size entries; calls past the caps or on another trader's symbol are still recorded as shadow calls,
-  so the record does not depend on which symbols happened to be free).
+  so the record does not depend on which symbols happened to be free), ``archived`` (the experiment is over:
+  nothing runs, and ``dual_run_report`` returns the final record frozen over Jev's own window).
 
 Nothing here raises into the trading loop: every failure becomes a row with ``outcome='error'`` and a log line.
 """
@@ -1051,6 +1052,9 @@ def startup_line(cfg: Any) -> str:
   mode = str(getattr(jcfg, "mode", "off") or "off")
   if mode == "off":
     return "JEV DUAL RUN: off (JEV_MODE=off) — set JEV_MODE=shadow and TYPESAFE_API_KEY in .env, then restart"
+  if mode == "archived":
+    return ("JEV DUAL RUN: archived (JEV_MODE=archived). The experiment is over: no TypeSafe calls, no Jev "
+            "orders; the dashboard and the Supervisor show its final record, frozen")
   key = "set" if os.getenv("TYPESAFE_API_KEY", "").strip() else "MISSING (idle until TYPESAFE_API_KEY is set)"
   sdk = _sdk_version()
   ls = getattr(cfg, "langsmith", None)
@@ -1125,14 +1129,15 @@ def _status(cfg: Any, summary: Dict[str, Any], rows: List[Dict[str, Any]], now: 
     bucket[key] = bucket.get(key, 0) + 1
   lat = sorted(int(r["latencyMs"]) for r in rows if isinstance(r.get("latencyMs"), (int, float)))
   resolved = next((r.get("model") for r in rows if r.get("model")), None)
-  state = "idle" if summary.get("skipped") else ("error" if summary.get("error") else "ok")
+  failed = _all_failed(rows)
+  state = "idle" if summary.get("skipped") else ("error" if summary.get("error") or failed else "ok")
   return {
     "ts": int(now),
     "mode": summary.get("mode"),
     "model": getattr(cfg.jev, "model", None),
     "resolvedModel": resolved,
     "state": state,
-    "reason": summary.get("skipped") or summary.get("error"),
+    "reason": summary.get("skipped") or summary.get("error") or failed,
     "asked": int(summary.get("asked") or 0),
     "outcomes": counts,
     "managed": managed,
@@ -1142,8 +1147,28 @@ def _status(cfg: Any, summary: Dict[str, Any], rows: List[Dict[str, Any]], now: 
   }
 
 
+def _all_failed(rows: List[Dict[str, Any]]) -> Optional[str]:
+  """The shared error when EVERY call of a pass failed (the most common detail), else None.
+
+  Oct 22-27: TypeSafe answered 402 (no credits left) on every call for five days while the pass health read
+  "ok", because only an exception out of the whole pass counted as an error. The dashboard showed a healthy
+  Jev that had not answered once.
+  """
+  if not rows or any(str(r.get("outcome") or "error") != "error" for r in rows):
+    return None
+  details: Dict[str, int] = {}
+  for r in rows:
+    d = str(r.get("detail") or "unknown error")[:160]
+    details[d] = details.get(d, 0) + 1
+  return f"every call failed: {max(details, key=details.get)}"
+
+
 def _save_status(memory: Any, status: Dict[str, Any]) -> None:
   try:
+    prev = memory.jev_status() if callable(getattr(memory, "jev_status", None)) else {}
+    if status.get("state") == "error" and (prev or {}).get("state") != "error":
+      # Once per outage, at WARNING (journald / the rotating log), not once per symbol at INFO.
+      logger.warning("JEV: dual run is failing: %s", scrub_detail(status.get("reason")) or "unknown")
     memory.set_jev_status(status)
   except Exception as exc:
     logger.warning("JEV: status not recorded (%s)", exc)
@@ -1527,11 +1552,14 @@ async def run_jev_pass(
           row["lsRunId"] = rid
     except Exception as exc:
       logger.warning("JEV: LangSmith trace failed (%s)", exc)
-  # One read-modify-write for the whole pass (was one full-file rewrite per row).
+  # One read-modify-write for the whole pass (was one full-file rewrite per row). A pass where EVERY call
+  # failed is not stored: the answer log keeps the newest 400 rows, and five days of 402s (Oct 22-27) had
+  # replaced every real answer in it. The status record below says why the pass failed.
+  stored = [] if _all_failed(answers) else answers
   if callable(getattr(memory, "record_jev_decisions", None)):
-    memory.record_jev_decisions(answers)
+    memory.record_jev_decisions(stored)
   else:
-    for row in answers:
+    for row in stored:
       memory.record_jev_decision(row)
   summary["rows"] = answers
   _save_status(memory, _status(cfg, summary, answers, now))
@@ -1971,23 +1999,79 @@ def _exits_compact(probes: List[Dict[str, Any]]) -> Dict[str, Any]:
   return {k: x.get(k) for k in ("verdict", "n", "takenR", "benchmarkR", "deltaR", "deltaRPerTrade")}
 
 
+def _jev_last_activity(memory: Any) -> Optional[int]:
+  """When Jev last did anything: its newest call, real answer (not an error) or close. None without a record."""
+  stamps = [int(p.get("ts") or 0) for p in memory.signal_probes(limit=0, trader="jev")]
+  if callable(getattr(memory, "jev_decisions", None)):
+    stamps += [int(r.get("ts") or 0) for r in memory.jev_decisions(limit=0)
+               if str(r.get("outcome") or "error") != "error"]
+  stamps += [int(c.get("ts") or 0) for c in memory.realized_closes(limit=400) if row_trader(c) == "jev"]
+  stamps = [t for t in stamps if t > 0]
+  return max(stamps) if stamps else None
+
+
+def _archived_report(memory: Any, cfg: Any, *, cost_pct: float) -> Dict[str, Any]:
+  """The stopped experiment's final record: both traders over JEV'S OWN window (first call → last activity),
+  computed once and frozen in memory (``jev_archive``), then only read.
+
+  Bounded at both ends on purpose: the LLM keeps trading after Jev stops, and an open-ended window would keep
+  moving the LLM's half of a head-to-head that is over. Frozen because retention keeps trimming old probes.
+  """
+  frozen = memory.jev_archive() if callable(getattr(memory, "jev_archive", None)) else {}
+  if frozen.get("traders"):
+    return frozen
+  until = _jev_last_activity(memory)
+  if until is None:
+    return {"mode": "archived"}       # never ran: nothing to keep, the panel stays hidden
+  out = _report(memory, cfg, cost_pct=cost_pct, mode="archived", until=until)
+  if out.get("traders") and not out.get("error"):
+    since = out.get("since")
+    out["archived"] = {"since": since, "until": until, "frozenAt": int(time.time()),
+                       "days": _r((until - since) / 86400.0, 1) if since else None}
+    if callable(getattr(memory, "set_jev_archive", None)):
+      memory.set_jev_archive(out)
+  return out
+
+
 def dual_run_report(memory: Any, cfg: Any, *, cost_pct: float) -> Dict[str, Any]:
   """Both dual-run traders, each judged on its own calls over the SAME window (since Jev's first call).
 
   Signal edge (every call's forward return net of ``cost_pct``, % and t — the probe scoreboard), closes
   (count, wins, R-multiples), Jev's outcome counts and median latency, how often it agreed with the LLM on
   the same symbol at the same time, and its 25 latest answers. Percentages, ratios, counts, labels and gate
-  codes only — no balance, size or $ figure. ``{"mode": "off"}`` alone when it never ran. Never raises.
+  codes only: no balance, size or $ figure. ``{"mode": "off"}`` alone when it never ran. In
+  ``JEV_MODE=archived`` the final record, frozen over Jev's own window (``_archived_report``). Never raises.
   """
   jcfg = getattr(cfg, "jev", None)
   mode = str(getattr(jcfg, "mode", "off") or "off")
+  if mode == "archived":
+    try:
+      return _archived_report(memory, cfg, cost_pct=cost_pct)
+    except Exception as exc:  # report-only: never raises into the loop or the publisher
+      logger.warning("dual-run archive unavailable: %s", exc)
+      return {"mode": mode, "error": f"{type(exc).__name__}"}
+  return _report(memory, cfg, cost_pct=cost_pct, mode=mode)
+
+
+def _report(memory: Any, cfg: Any, *, cost_pct: float, mode: str, until: Optional[int] = None) -> Dict[str, Any]:
+  """``dual_run_report``'s body; ``until`` closes the window (the archive): calls, closes and answers after
+  it are left out, and the last-pass health is not reported."""
+  jcfg = getattr(cfg, "jev", None)
   out: Dict[str, Any] = {"mode": mode}
+
+  def in_window(ts: Any, since: Optional[int]) -> bool:
+    t = int(ts or 0)
+    return (since is None or t >= since) and (until is None or t <= until)
+
   try:
     recent = memory.jev_decisions(limit=0) if callable(getattr(memory, "jev_decisions", None)) else []
+    if until is not None:
+      recent = [r for r in recent if str(r.get("outcome") or "error") != "error" and int(r.get("ts") or 0) <= until]
     if mode == "off" and not recent:
       return out
     out["model"] = getattr(jcfg, "model", None)
-    out["status"] = public_status(memory.jev_status() if callable(getattr(memory, "jev_status", None)) else {})
+    if until is None:
+      out["status"] = public_status(memory.jev_status() if callable(getattr(memory, "jev_status", None)) else {})
     # Jev's FIRST call on record (saved once in memory), never the oldest row of the 400-answer log: that log
     # held 6.6h on Oct 4, so "since Jev started" compared 26 calls with 11 and hid Jev's −1R WLD loss.
     since = memory.trader_since("jev") if callable(getattr(memory, "trader_since", None)) else None
@@ -1999,17 +2083,17 @@ def dual_run_report(memory: Any, cfg: Any, *, cost_pct: float) -> Dict[str, Any]
     out["recentSince"], out["recentN"] = recent_since, len(recent)
     closes = memory.realized_closes(limit=400)
     traders: Dict[str, Any] = {}
-    probes_by_trader = {name: memory.signal_probes(limit=0, trader=name) for name in KNOWN_TRADERS}
+    probes_by_trader = {name: [p for p in memory.signal_probes(limit=0, trader=name)
+                               if until is None or int(p.get("ts") or 0) <= until] for name in KNOWN_TRADERS}
     for name in KNOWN_TRADERS:
-      probes = [p for p in probes_by_trader[name] if since is None or int(p.get("ts") or 0) >= since]
+      probes = [p for p in probes_by_trader[name] if in_window(p.get("ts"), since)]
       # Each trader at its OWN holding mix — the one its order path is staked on (agent's signal_edge_{name}).
       stats = signal_edge_stats(probes, cost_pct=cost_pct,
                                 family_horizons=safe_family_horizons(memory, trader=name),
                                 family_horizon_weights=safe_family_horizon_weights(memory, trader=name))
       best = stats.get("best_horizon")
       row = (stats.get("by_horizon") or {}).get(best or "", {}) if best else {}
-      mine = [c for c in closes if (row_trader(c) or DEFAULT_TRADER) == name
-              and (since is None or int(c.get("ts") or 0) >= since)]
+      mine = [c for c in closes if (row_trader(c) or DEFAULT_TRADER) == name and in_window(c.get("ts"), since)]
       wins = sum(1 for c in mine if (_f(c.get("pnl")) or 0.0) > 0)
       rs = [r for r in (_f(c.get("realizedR")) for c in mine) if r is not None]
       # The real-money race: every close in the window, oldest first, as ratios only (edge.account_pct — never $).
@@ -2042,7 +2126,8 @@ def dual_run_report(memory: Any, cfg: Any, *, cost_pct: float) -> Dict[str, Any]
         },
         # Does stated confidence mean anything? (F7) — and did its own early closes beat the exit stack?
         "calibration": calibration_table(probes),
-        "exits": _exits_compact(memory.exit_probes(limit=200, trader=name)
+        "exits": _exits_compact([e for e in memory.exit_probes(limit=200, trader=name)
+                                 if until is None or int(e.get("ts") or 0) <= until]
                                 if callable(getattr(memory, "exit_probes", None)) else []),
       }
     out["traders"] = traders

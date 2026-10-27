@@ -172,7 +172,7 @@ class TradingConfig:
   price_trigger_max_multiplier: float = 2.0
 
 
-JEV_MODES = ("off", "shadow", "live")
+JEV_MODES = ("off", "shadow", "live", "archived")
 
 
 @dataclass
@@ -190,8 +190,12 @@ class JevConfig:
   ``manage_positions`` (live): each pass first shows Jev its own open positions — what happened since entry —
   and lets it hold, tighten the stop, extend the target or close, executed by code through the LLM's own
   monotonic tool bodies and scored like the LLM's closes (exit probes vs the replayed exit stack).
+
+  ``archived`` ends the experiment: nothing calls TypeSafe and Jev places or manages nothing, but the dashboard
+  and the Supervisor keep its record as a stopped experiment, frozen once over its own window
+  (``jev.dual_run_report``). Jev was archived on 2026-10-27: no edge after 22 days and out of API credits.
   """
-  mode: str = "off"                 # off | shadow | live
+  mode: str = "off"                 # off | shadow | live | archived (stopped: no calls, final record frozen)
   model: str = "jev-latest"         # pin a versioned id (e.g. jev-1.13.0) once its record matters
   max_open_positions: int = 1       # Jev-owned open positions + resting entries, at most
   max_entries_per_day: int = 6      # Jev live entries per UTC day, at most (a runaway-model guard)
@@ -199,6 +203,50 @@ class JevConfig:
   timeout_sec: float = 5.0          # per request; Jev answers in ~70-500 ms
   risk_scale: float = 1.0           # extra multiplier on Jev's risk budget (<= 1 only shrinks)
   manage_positions: bool = True     # live: Jev may hold / protect / extend / close its own open positions
+
+
+JUDGE_MODES = ("off", "shadow", "live")
+JUDGE_BACKENDS = ("openai", "microsoft")
+
+
+@dataclass
+class JudgeConfig:
+  """The Judge (src/judge.py): a decision model that HELPS the trading agent instead of trading next to it.
+
+  Built on the Jev lessons (docs/analysis/2026-10-27-market-and-next-decision-model.md). Two jobs:
+
+  * **call judge**: every direction call the agent makes is shown, blind to its side, to the Decisions API
+    (labels plus chart images), asked where price will be over the playbook's holding time, in every option
+    order. The answer is stamped on the call's signal probe and scored on the settled return next to the
+    agent's own stated confidence.
+  * **run triage**: before a flat-book agent run, "will this run put a new call on record?" Scored against
+    what the run did.
+
+  ``shadow`` records and scores only. ``live`` lets each job act, but only once ITS OWN record proves it:
+  the call judge can shrink a call to the explore size when its low band is shown to lose (never a veto,
+  never an upsize), and triage can skip a run it rates below a threshold set by the miss budget, while one
+  run in ``1 / triage_explore_rate`` of those still goes ahead to keep measuring and no gap ever exceeds
+  ``triage_max_skip_min``. Empty endpoint / key / model fall back to the trading agent's AZURE_OPENAI_*.
+  ``control_endpoint`` (off when empty) asks the same questions to a second backend, e.g. Microsoft-Decision-1.
+  """
+  mode: str = "shadow"               # off | shadow (record + score) | live (acts once its own record proves it)
+  backend: str = "openai"            # openai = Azure OpenAI Decisions API (gpt-6-luna) | microsoft = Microsoft-Decision-1
+  endpoint: str = ""                 # "" = AZURE_OPENAI_ENDPOINT
+  api_key: str = ""                  # "" = AZURE_OPENAI_API_KEY
+  model: str = ""                    # deployment name; "" = AZURE_OPENAI_DEPLOYMENT
+  control_backend: str = "microsoft"
+  control_endpoint: str = ""         # "" = no control run
+  control_api_key: str = ""          # "" = the primary key
+  control_model: str = ""
+  timeout_sec: float = 4.0           # per request; the order path waits at most this long for a second opinion
+  call_judge: bool = True
+  triage: bool = True
+  chart_images: bool = True          # openai backend: send 15m / 1h / 4h candle charts with the labels
+  triage_miss_budget: float = 0.10   # live: share of call-making runs a skip may miss, measured on the record
+  triage_explore_rate: float = 0.25  # live: share of would-skip runs that still run, so the record stays honest
+  triage_max_skip_min: float = 60.0  # live: never go longer than this without a full run
+  triage_min_runs: int = 200         # live: labelled runs needed before triage may skip anything
+  triage_min_useful: int = 30        # ...of which at least this many put a call on record
 
 
 @dataclass
@@ -487,6 +535,7 @@ class AppConfig:
   # load_config wires env overrides explicitly.
   edge: EdgeConfig = field(default_factory=EdgeConfig)
   jev: JevConfig = field(default_factory=JevConfig)
+  judge: JudgeConfig = field(default_factory=JudgeConfig)
 
 
 def load_config() -> AppConfig:
@@ -707,6 +756,26 @@ def load_config() -> AppConfig:
       risk_scale=float(os.getenv("JEV_RISK_SCALE", "1.0")),
       manage_positions=_as_bool(os.getenv("JEV_MANAGE_POSITIONS"), True),
     ),
+    judge=JudgeConfig(
+      mode=os.getenv("JUDGE_MODE", "shadow").strip().lower() or "shadow",
+      backend=os.getenv("JUDGE_BACKEND", "openai").strip().lower() or "openai",
+      endpoint=os.getenv("JUDGE_ENDPOINT", "").strip(),
+      api_key=os.getenv("JUDGE_API_KEY", "").strip(),
+      model=os.getenv("JUDGE_MODEL", "").strip(),
+      control_backend=os.getenv("JUDGE_CONTROL_BACKEND", "microsoft").strip().lower() or "microsoft",
+      control_endpoint=os.getenv("JUDGE_CONTROL_ENDPOINT", "").strip(),
+      control_api_key=os.getenv("JUDGE_CONTROL_API_KEY", "").strip(),
+      control_model=os.getenv("JUDGE_CONTROL_MODEL", "").strip(),
+      timeout_sec=float(os.getenv("JUDGE_TIMEOUT_SEC", "4")),
+      call_judge=_as_bool(os.getenv("JUDGE_CALLS"), True),
+      triage=_as_bool(os.getenv("JUDGE_TRIAGE"), True),
+      chart_images=_as_bool(os.getenv("JUDGE_CHART_IMAGES"), True),
+      triage_miss_budget=float(os.getenv("JUDGE_TRIAGE_MISS_BUDGET", "0.10")),
+      triage_explore_rate=float(os.getenv("JUDGE_TRIAGE_EXPLORE_RATE", "0.25")),
+      triage_max_skip_min=float(os.getenv("JUDGE_TRIAGE_MAX_SKIP_MIN", "60")),
+      triage_min_runs=int(os.getenv("JUDGE_TRIAGE_MIN_RUNS", "200")),
+      triage_min_useful=int(os.getenv("JUDGE_TRIAGE_MIN_USEFUL", "30")),
+    ),
   )
 
   validate_config(config)
@@ -784,6 +853,25 @@ def validate_config(cfg: AppConfig) -> None:
     invalid.append(f"JEV_TIMEOUT_SEC={jev.timeout_sec} (must be >0 and <=60)")
   if not (0.0 < jev.risk_scale <= 1.0):
     invalid.append(f"JEV_RISK_SCALE={jev.risk_scale} (must be >0 and <=1.0 — it can only shrink Jev's risk)")
+  judge = cfg.judge
+  if judge.mode not in JUDGE_MODES:
+    invalid.append(f"JUDGE_MODE={judge.mode} (must be one of {', '.join(JUDGE_MODES)})")
+  if judge.backend not in JUDGE_BACKENDS or judge.control_backend not in JUDGE_BACKENDS:
+    invalid.append(f"JUDGE_BACKEND / JUDGE_CONTROL_BACKEND must be one of {', '.join(JUDGE_BACKENDS)}")
+  if judge.backend == "microsoft" and not (judge.endpoint and judge.model):
+    invalid.append("JUDGE_BACKEND=microsoft needs JUDGE_ENDPOINT and JUDGE_MODEL (the Foundry deployment)")
+  if judge.control_endpoint and not judge.control_model:
+    invalid.append("JUDGE_CONTROL_ENDPOINT needs JUDGE_CONTROL_MODEL (the control deployment name)")
+  if not (0.0 < judge.timeout_sec <= 30.0):
+    invalid.append(f"JUDGE_TIMEOUT_SEC={judge.timeout_sec} (must be >0 and <=30)")
+  if not (0.0 <= judge.triage_miss_budget < 1.0):
+    invalid.append(f"JUDGE_TRIAGE_MISS_BUDGET={judge.triage_miss_budget} (must be 0 to <1)")
+  if not (0.0 < judge.triage_explore_rate <= 1.0):
+    invalid.append(f"JUDGE_TRIAGE_EXPLORE_RATE={judge.triage_explore_rate} (must be >0 and <=1)")
+  if judge.triage_max_skip_min <= 0:
+    invalid.append(f"JUDGE_TRIAGE_MAX_SKIP_MIN={judge.triage_max_skip_min} (must be >0)")
+  if judge.triage_min_runs < 1 or judge.triage_min_useful < 1:
+    invalid.append("JUDGE_TRIAGE_MIN_RUNS and JUDGE_TRIAGE_MIN_USEFUL must be >=1")
 
   if invalid:
     raise ValueError(

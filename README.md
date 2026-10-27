@@ -13,6 +13,7 @@ Three specialized agents collaborate in a continuous loop: a **Trading Agent** t
 - [Telegram Notifications](#telegram-notifications)
 - [Supervisor Agent](#supervisor-agent-interactive-telegram-bot)
 - [Jev Dual Run](#jev-dual-run-a-second-trader) — a second, classifier trader (typesafe.ai Jev) on the same order path
+- [The Judge](#the-judge-a-helper-for-luna): a decision model that helps the LLM instead of trading next to it
 - [Backtesting](#backtesting)
 - [How the Main Loop Works](#how-the-main-loop-works)
 - [Project Structure](#project-structure)
@@ -756,7 +757,7 @@ OTLP export for Azure Monitor is supported via `OTEL_EXPORTER_OTLP_ENDPOINT` and
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `JEV_MODE` | `off` | `off` \| `shadow` (every Jev call gated + scored, no orders) \| `live` (trial-size real entries) |
+| `JEV_MODE` | `off` | `off` \| `shadow` (every Jev call gated + scored, no orders) \| `live` (trial-size real entries) \| `archived` (stopped: no calls, the dashboard shows the final record, frozen) |
 | `TYPESAFE_API_KEY` | — | typesafe.ai API key (read by `typesafe-sdk`); required for `shadow`/`live` |
 | `JEV_MODEL` | `jev-latest` | `jev-latest`, `jev-preview` or a pinned version (e.g. `jev-1.13.0`); the resolved version is stamped on every call |
 | `JEV_MAX_OPEN_POSITIONS` | `1` | Live: Jev's concurrent open positions + resting entries |
@@ -765,6 +766,22 @@ OTLP export for Azure Monitor is supported via `OTEL_EXPORTER_OTLP_ENDPOINT` and
 | `JEV_TIMEOUT_SEC` | `5` | Per-request timeout (one retry on 408/429/5xx) |
 | `JEV_RISK_SCALE` | `1.0` | Extra shrink (0 < x ≤ 1) on top of the explore floor — can only reduce Jev's risk |
 | `JEV_MANAGE_POSITIONS` | `true` | Live: each pass Jev reviews its own open positions and may hold / tighten the stop / move the target / close (above the entry confidence floor) |
+
+### Judge
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `JUDGE_MODE` | `shadow` | `off` \| `shadow` (record and score only) \| `live` (acts, but only once its own record proves it: shrink-only sizing, triage skips inside the miss budget) |
+| `JUDGE_BACKEND` | `openai` | `openai` = Azure OpenAI Decisions API (`/openai/v1/decisions`, gpt-6-luna, labels + chart images) \| `microsoft` = Microsoft-Decision-1 (`/providers/microsoft/v1/systemone`, text only) |
+| `JUDGE_ENDPOINT` / `JUDGE_API_KEY` / `JUDGE_MODEL` | empty | Empty = the trading agent's `AZURE_OPENAI_ENDPOINT` / `AZURE_OPENAI_API_KEY` / `AZURE_OPENAI_DEPLOYMENT`. The Decisions API needs a gpt-6-luna deployment, and not in East US 2 |
+| `JUDGE_CONTROL_ENDPOINT` / `JUDGE_CONTROL_API_KEY` / `JUDGE_CONTROL_MODEL` | empty | Optional control: the same questions to a second backend (`JUDGE_CONTROL_BACKEND`, default `microsoft`). Off while the endpoint is empty |
+| `JUDGE_TIMEOUT_SEC` | `4` | Per request. The order path waits at most this long for a second opinion, then goes on without one |
+| `JUDGE_CALLS` / `JUDGE_TRIAGE` | `true` | The two jobs, separately |
+| `JUDGE_CHART_IMAGES` | `true` | openai backend: send 15m / 1h / 4h candle charts with the labels |
+| `JUDGE_TRIAGE_MISS_BUDGET` | `0.10` | Live: share of call-making runs a skip may miss, measured on the record |
+| `JUDGE_TRIAGE_EXPLORE_RATE` | `0.25` | Live: share of would-skip runs that still run, so the record stays honest (weighted 1 / rate) |
+| `JUDGE_TRIAGE_MAX_SKIP_MIN` | `60` | Live: never go longer than this without a full run |
+| `JUDGE_TRIAGE_MIN_RUNS` / `JUDGE_TRIAGE_MIN_USEFUL` | `200` / `30` | Live: labelled runs (and how many of them made a call) before triage may skip anything |
 
 ## Telegram Notifications
 
@@ -824,6 +841,7 @@ Talk back to the bot. The Supervisor Agent listens for your Telegram messages, p
 - **Read the gate scoreboard** -- `get_gate_scoreboard` returns, per directional gate and side, what the gate blocks vs what it allows on the same day (from model-independent gate-state readings, hard refusals and hatch admissions), net of cost with a day-clustered SE. Report-only: the Supervisor is told not to pass a gate verdict to the trading agent unless you ask.
 - **Read the edge scoreboard** -- `get_edge_scoreboard` returns each playbook's measured edge per family **and per side** (n, net of cost, SE, t, verdict) with the `standAside` / `stake` the order path applies right now, plus per-model confidence informativeness — so "why did it refuse continuation?" and "does the new model's confidence mean anything?" have a direct answer.
 - **Read the dual-run report** -- `get_dual_run_report` compares the LLM trader and the Jev trader (see [Jev Dual Run](#jev-dual-run-a-second-trader)), each on its own calls over the same window. Report-only: not relayed to the trading agent unless you ask.
+- **Read the judge report**: `get_judge_report` shows how the judge's blind read ranks the LLM's calls next to the LLM's own confidence, and what run triage would save and miss (see [The Judge](#the-judge-a-helper-for-luna)). Report-only.
 - **Web search** -- search the web for market context, news, or any other information.
 - **Write notes for the trading agent** -- influence the trading agent's behavior:
   - **Temporary notes** (one-time, highest priority): injected into the trading agent's system prompt on the next run only, then auto-deleted. These override any conflicting rules. Example: "Close all BTC positions immediately."
@@ -928,6 +946,17 @@ LLM agent run ──► analyses cached ──► Jev pass (src/jev.py)
 
 Start with `JEV_MODE=shadow` for a few days, compare the two records in the panel, then `live`.
 
+**Archived (Oct 27, 2026).** The Jev experiment is over. From Sep 30 to Oct 22 (22 days) Jev made 424 calls and
+17 real trades: its calls lost money after cost (−0.18% per call at 1h, t −1.9; −0.48% at 4h, t −2.0), its
+confidence ran backwards (calls at 0.8+ went the right way 41% of the time, calls at 0.6-0.7 75%) and its trades
+cost −1.32% of the account. Luna over the same window: no edge either (t −0.1 at 4h), −1.37% over 52 trades.
+TypeSafe ran out of credits on Oct 22 and every call after that was a 402. `JEV_MODE=archived` stops all calls and
+keeps the record: `dual_run_report` freezes both traders over Jev's own window (first call to last activity,
+`archived.since` / `archived.until`) in memory (`jev_archive`), and the dashboard moves the panel to the page end
+with an ARCHIVED tag. Two fixes came out of the outage: a pass where every call fails now reads `error` (with
+the shared reason, one WARNING per outage) instead of `ok`, and it is not written to the 400-row answer log,
+which five days of 402s had filled.
+
 **Seeing what Jev is doing**
 
 | Where | What you get |
@@ -938,6 +967,42 @@ Start with `JEV_MODE=shadow` for a few days, compare the two records in the pane
 | Dashboard (`dualRun`, read from the published blob — never from the bot) | Its own **"Jev vs Luna"** section right under Performance (named by model): a plain-words headline (real money and calls after cost, like for like, and whether either record clears \|t\| ≥ 1), a scoreboard (real money, trades won, average R, calls net after cost, right direction, verdict — the better number marked), a real-money race (cumulative % of the account per trader), call quality by horizon and a confidence-calibration chart, each with a table twin under "Numbers behind the charts"; then last-pass health, option-order sensitivity and, collapsed, every recent answer: Jev's call and probabilities, the LLM's call on the same coin at the same time, the code-built plan, what the order path did (scored / repeat / stake / gate), the trade's result once closed, how price moved its way after 15m / 1h / 4h — and Jev's management answers on its own positions |
 | LangSmith | One trace per pass, `Jev Dual Run (<mode>)`, with one `llm` run per position managed (`Jev manage SOL-USDT`) and per symbol asked: the exact state and questions sent, Jev's answers, the bracket / action and the outcome, input tokens. Once a traced call's 4h window settles, its forward returns are attached as feedback (`fwd_15m`, `fwd_60m`, `fwd_240m`, `right_way_60m`); a placed call also gets `realized_r` when its trade closes. Posted: the first pass after start, every pass with a live entry attempt, an action on a position, or an error, the rest at `LANGSMITH_SAMPLE_RATE` (the monthly trace cap) |
 | Supervisor | `get_dual_run_report` — the same report as the dashboard panel |
+
+## The Judge (a helper for Luna)
+
+Jev asked whether a second classifier could trade from the same labels. It couldn't: its calls lost money, its
+confidence ran backwards and 112 of 117 calls agreed with the LLM. The judge (`src/judge.py`) keeps the lessons
+and points a cheap decision model at the two places it can help the system make money. It never trades.
+
+**Call judge.** Every LLM direction call is shown to the Decisions API *blind*: no side, no playbook, no stated
+confidence. It reads the coin in words (`jev.jev_state`) plus 15m / 1h / 4h candle charts (rendered in pure
+Python, no text in the picture) and answers one question: up beyond cost, down beyond cost, or flat, over the
+playbook's holding time (`judge.call_horizon`: the fade hold, else the heaviest horizon in the family's mix).
+The question is asked in all three option orders and averaged, and the spread is kept. The answer is stamped on
+the call's signal probe (`entryContext.judge`) and scored on the same settled, de-overlapped return as the
+LLM's own stated confidence (`judge.call_scoreboard`): within-day rank correlation, net per support band
+(rolling terciles), agree vs disagree, the top band on benched sides, calibration. A repeat call that would
+not be stored is not judged (`memory.probe_would_repeat`, the same rule as the probe).
+
+**Run triage.** About 165 runs a day, one order every two days. Before a flat-book run with nothing pending
+(no positions, no resting orders, no lifecycle events, no one-shot notes, no forced research or calendar
+refresh) the judge is asked "will this review put a new call on record?" both ways round. The answer is
+stored (`judge_triage`) and labelled with what the run did (`memory.calls_since` + orders).
+
+**What it can change, and when.** In `shadow` nothing. In `live` each job acts only once its own record says
+so. A call in the judge's low band is sized at the explore floor while that band is proven to lose
+(`shrinkLowBand`: verdict informative, low band n ≥ 20, net ≤ 0, t ≤ −1); it joins the worse-of rule with the
+other size factors, so it never raises size and never refuses a call. Triage skips a run rated below the
+threshold its record supports: the highest p that would have missed at most `JUDGE_TRIAGE_MISS_BUDGET` of the
+call-making runs, armed only after `JUDGE_TRIAGE_MIN_RUNS`. One in four would-skip runs still runs (weighted
+4x, so the record isn't biased by the skips), no gap exceeds `JUDGE_TRIAGE_MAX_SKIP_MIN`, and a skipped run moves
+neither the flat backoff nor the forced-research count.
+
+**Seeing it.** At start: `JUDGE: shadow on openai model=gpt-6-luna jobs=call judge, run triage images=on
+control=none. It records and scores only.` Hourly: `JUDGE (shadow): calls n=… verdict=… rho=… (Luna's confidence
+rho=…) bands […] agree=… shrink=off | triage 24h asked=… useful=… wouldSkip=… auc=… armed=…`. A failing backend
+logs one WARNING per outage. Dashboard: the **Second opinion** panel (`judge` in the blob). Supervisor:
+`get_judge_report`. Every deploy runs `scripts/judge_smoke.py` once, which says whether the endpoint answers.
 
 ## Backtesting
 
@@ -984,14 +1049,16 @@ src/
   position_context.py  Facts about the trade behind an open position (carry hold on the contract's funding clock, noise band, original risk, restart peak) + the model's entryThesis + exit-probe replay inputs
   protection.py        Code-driven profit guards: breakeven ratchet, give-back cap, no-chase (runs every poll)
   safety.py            Revocable background-run authority and serialized exchange-write lock
-  supervisor.py        Supervisor agent tools (read logs, memory, config, edge + gate scoreboards, dual-run report, write notes)
-  jev.py               Jev dual run: state, code-built bracket, System One questions, the pass, the dual-run report
+  supervisor.py        Supervisor agent tools (read logs, memory, config, edge + gate scoreboards, dual-run and judge reports, write notes)
+  jev.py               Jev dual run (archived): state, code-built bracket, System One questions, the pass, the dual-run report
+  judge.py             The judge: blind second opinion on each LLM call + run triage (Decisions API / Microsoft-Decision-1), scoring, report
   telegram.py          Telegram notification sender (async, background thread)
   telegram_bot.py      Telegram long-polling bot for Supervisor Agent
   utils.py             Symbol normalization utilities
   wsgi.py              Gunicorn WSGI shim for service deployment
 scripts/
   resettle_probes_futures.py  One-off: re-settle stored probes on 1m futures bars (+ funding) and backfill stackR on agent exit probes; bot STOPPED
+  judge_smoke.py       One live round trip to the judge's endpoint (setup_service.sh runs it every deploy)
 tests/
   test_analytics.py    Analytics and indicator tests
   test_config.py       Configuration validation tests
@@ -1075,6 +1142,8 @@ Details that matter if you change it:
 - **No `--upgrade`.** `requirements.txt` pins *floors* (`>=`), so a plain install already lifts anything below the floor; `--upgrade` would pull the newest of everything and walk off the combination those floors were verified against.
 - **Nothing restarts unless the install verifies.** After installing, the script runs `pip check` and then imports every module the installed requirements provide (derived from package metadata, so the list cannot drift). If either fails it exits non-zero *before* the unit is rewritten, so the previously working service keeps running. The stamp is only written on success, so a failed deploy retries next time instead of believing it succeeded.
 - `DEPS_ONLY=1 bash setup_service.sh` syncs dependencies and exits without touching systemd — no root required. `FORCE_PIP_INSTALL=1` re-installs even when `requirements.txt` is unchanged.
+- **Jev archive, once.** The first deploy after Oct 27 2026 sets `JEV_MODE=archived` in the server's `.env` (a timestamped `.env.bak-*` first, same owner and permissions) and leaves a `# jev-archived-by-setup` marker, so it never touches `JEV_MODE` again. `SKIP_JEV_ARCHIVE=1` skips it.
+- **Judge smoke check.** After the restart, `scripts/judge_smoke.py` sends one tiny request to the judge's endpoint and prints `ok` with the model and latency, or why it failed (a 404 usually means the region or the deployment name). It never blocks the deploy. `SKIP_JUDGE_SMOKE=1` skips it.
 
 ```bash
 # sync dependencies only (no root, no service changes)

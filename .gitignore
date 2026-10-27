@@ -191,6 +191,8 @@ cython_debug/
 .env.local
 .claude
 .env.backup
+# Timestamped .env backups (setup_service.sh writes one before its one-time JEV_MODE=archived change). Secrets.
+.env.bak-*
 
 .supervisor_conversation.json
 traide.log.1

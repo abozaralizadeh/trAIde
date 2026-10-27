@@ -44,6 +44,7 @@ from .edge import (
 )
 from .regime import coherent_risk_fraction, macro_event_entry_block, macro_event_window
 from .jev import dual_run_report, row_trader
+from .judge import judge_report
 from .memory import MAX_SIGNAL_PROBES, MemoryStore
 from .utils import normalize_symbol as _normalize_symbol
 
@@ -266,6 +267,7 @@ class DashboardPublisher:
       "macroEvents": self._build_macro_events(memory, cfg),
       "exitDiscipline": self._build_exit_discipline(memory),
       "dualRun": self._build_dual_run(memory, cfg),
+      "judge": self._build_judge(memory, cfg),
       "drawdownPct": dd_total,
       "openPositions": len(pos_list),
       "positions": pos_list,
@@ -608,6 +610,19 @@ class DashboardPublisher:
     except Exception:
       cost = 0.0
     return dual_run_report(memory, cfg, cost_pct=cost)
+
+  def _build_judge(self, memory: MemoryStore, cfg) -> Dict[str, Any]:
+    """The judge panel (``judge.judge_report``): how its blind read ranks the LLM's calls next to the LLM's own
+    confidence, and what run triage would save and miss. Shares, t-stats and counts only, never $. Never raises."""
+    try:
+      cost = self._cost_basis(memory, cfg)["cost"]
+    except Exception:
+      cost = 0.0
+    try:
+      return judge_report(memory, cfg, cost_pct=cost)
+    except Exception as exc:  # pragma: no cover - defensive
+      logger.debug("judge panel unavailable: %s", exc)
+      return {"mode": getattr(getattr(cfg, "judge", None), "mode", "off")}
 
   def _allow_usd(self) -> bool:
     return self.cfg.disclosure in ("absolute", "both")

@@ -1175,7 +1175,10 @@ def run_trading_agent(
   entry_token: str | None = None,
   funding_clock: Any | None = None,
   market_state: Callable[[], Dict[str, Any] | None] | None = None,
+  judge: Any | None = None,
+  triggers: List[str] | None = None,
 ) -> dict[str, Any]:
+  run_started_ts = time.time()
   # Azure OpenAI async client configured for Agents SDK.
   if openai_client is None:
     openai_client = _build_openai_client(cfg)
@@ -1348,7 +1351,7 @@ def run_trading_agent(
           # -> 'insufficient data' -> explore floor (trial size). Same cost; its OWN holding-time mix (the
           # LLM's holds per family until Jev has closed it often enough — edge._owned_hold_mix), and the
           # LLM's mix above is the LLM's closes alone, so a Jev close never moves an LLM verdict.
-          if getattr(getattr(cfg, "jev", None), "mode", "off") != "off":
+          if getattr(getattr(cfg, "jev", None), "mode", "off") in ("shadow", "live"):
             _jev_weights = safe_family_horizon_weights(memory, trader="jev")
             state["family_horizon_weights_jev"] = _jev_weights
             state["signal_edge_jev"] = signal_edge_stats(
@@ -1625,6 +1628,27 @@ def run_trading_agent(
     except Exception as exc:
       logger.warning("LangSmith run context init failed: %s", exc)
 
+  # RUN TRIAGE (src/judge.py): on a flat book with nothing pending, ask the judge whether this review will put a
+  # new call on record, before the expensive part. Shadow records the answer; live may skip the run, but only
+  # below the threshold the judge's own record supports, with explore runs and a maximum gap (judge.triage_decision).
+  triage_row = _judge_triage(cfg, judge, memory, snapshot, triggers=triggers, market_state=market_state,
+                             edge_state=_edge_state, force_research=force_research,
+                             refresh_calendar=refresh_calendar, recent_fills=recent_fills,
+                             notes_pending=bool(temporary_notes))
+  if triage_row and triage_row.get("decision") == "skipped":
+    logger.info("JUDGE TRIAGE: run skipped (p=%.3f below the record's threshold %.3f; nothing pending, book flat)",
+                float(triage_row.get("p") or 0.0), float(triage_row.get("threshold") or 0.0))
+    _judge_after_run(cfg, memory, judge)
+    return {
+      "narrative": "Run triage skipped this review: the judge rated a new call unlikely, below the threshold its "
+                   "own record supports. Nothing was pending and the book was flat.",
+      "tool_results": [], "decisions": [], "handoffs": [], "research": [], "agentsUsed": [],
+      "triageSkipped": True, "triage": {k: triage_row.get(k) for k in ("p", "threshold", "decision")},
+    }
+  if judge is not None:
+    from .judge import mark_full_run
+    mark_full_run()
+
   # Tools live in src/tools.py; build them bound to this run's context (lazy import avoids a cycle).
   from .tools import build_tools
   # Filled in place below once the trading prompt is final (before the Runner starts, so before any tool
@@ -1660,6 +1684,8 @@ def run_trading_agent(
     # The poll loop's cache-only per-contract funding clock: the hand-close hold check reads the same carry hold
     # the exit manager uses (tools._code_hold_refusal -> position_context.trade_context).
     funding_clock=funding_clock,
+    # The judge (src/judge.py): a blind second opinion recorded on each direction call's probe. None = off.
+    judge=judge,
   ))
   place_market_order = _tools.place_market_order
   place_limit_order = _tools.place_limit_order
@@ -2404,7 +2430,8 @@ def run_trading_agent(
   except Exception as exc:
     logger.warning("ENTRY THESIS: not attached this run (%s)", exc)
   # Dual run (live): rows another trader owns carry managedBy, and a one-line note says what that means.
-  if getattr(getattr(cfg, "jev", None), "mode", "off") == "live":
+  # Archived too: a position Jev opened before the stop is still its own (code manages the exit), not the LLM's.
+  if getattr(getattr(cfg, "jev", None), "mode", "off") in ("live", "archived"):
     try:
       if _attach_dual_run_owners(user_state_obj, _tools.owner_of):
         user_state_obj["dualRun"] = (
@@ -2851,6 +2878,10 @@ def run_trading_agent(
     funding_clock=funding_clock,
   )
 
+  if triage_row and triage_row.get("id"):
+    _settle_triage(memory, triage_row["id"], run_started_ts, tool_outputs)
+  _judge_after_run(cfg, memory, judge)
+
   return {
     "narrative": narrative,
     "tool_results": tool_outputs,
@@ -2859,7 +2890,64 @@ def run_trading_agent(
     "research": research_activity,
     "agentsUsed": sorted(agents_used),
     "jev": jev_summary,
+    **({"triage": {k: triage_row.get(k) for k in ("p", "threshold", "decision")}} if triage_row else {}),
   }
+
+
+def _judge_triage(cfg: AppConfig, judge: Any, memory: Any, snapshot: TradingSnapshot, *, triggers: Any,
+                  market_state: Any, edge_state: Callable[[], Dict[str, Any]], force_research: bool,
+                  refresh_calendar: bool, recent_fills: Any, notes_pending: bool = False) -> Dict[str, Any] | None:
+  """Ask run triage about this run (src/judge.py ``triage_run``), or None. Only a flat book with nothing pending
+  (no lifecycle events, no one-shot Supervisor notes, which this run has already consumed), no forced research and
+  no calendar refresh is eligible: every other run always goes ahead. Total."""
+  if judge is None:
+    return None
+  try:
+    from .judge import triage_run
+    eligible = not (
+      snapshot.futures_positions or snapshot.futures_pending_orders or snapshot.spot_pending_orders
+      or force_research or refresh_calendar or recent_fills or notes_pending
+    )
+    ms = market_state() if callable(market_state) else None
+    return triage_run(judge, memory, cfg=cfg, eligible=eligible, triggers=triggers, market_state=ms,
+                      signal_edge=(edge_state() or {}).get("signal_edge"))
+  except Exception as exc:
+    logger.warning("JUDGE TRIAGE: skipped for this run (%s)", exc)
+    return None
+
+
+def _settle_triage(memory: Any, row_id: str, since_ts: float, tool_outputs: List[Any]) -> None:
+  """Label a triage answer with what the run did: calls put on record (probes, gate refusals) and orders. Total."""
+  try:
+    orders = sum(
+      1 for out in tool_outputs or []
+      if isinstance(out, dict) and not (out.get("rejected") or out.get("error") or out.get("skipped"))
+      and (out.get("orderId") or out.get("pendingLimitEntry"))
+    )
+    memory.settle_judge_triage(row_id, {**memory.calls_since(since_ts), "orders": orders})
+  except Exception as exc:
+    logger.warning("JUDGE TRIAGE: outcome not recorded (%s)", exc)
+
+
+_judge_report_hour: Dict[str, int] = {}
+
+
+def _judge_after_run(cfg: AppConfig, memory: Any, judge: Any) -> None:
+  """Once an hour, the judge's record in one log line (the dashboard panel, in text). Report-only. Total."""
+  if judge is None:
+    return
+  try:
+    hour = int(time.time() // 3600)
+    if _judge_report_hour.get("h") == hour:
+      return
+    _judge_report_hour["h"] = hour
+    from .edge import probe_cost_pct
+    from .judge import describe_report, judge_report
+    line = describe_report(judge_report(memory, cfg, cost_pct=probe_cost_pct(memory, cfg)))
+    if line:
+      logger.info(line)
+  except Exception as exc:
+    logger.warning("JUDGE: report line skipped (%s)", exc)
 
 
 def _run_jev_dual_pass(

@@ -562,6 +562,87 @@ def _probe_family(row: Any) -> str:
   return str(ctx.get("setupFamily") or "other").strip().lower() or "other"
 
 
+JUDGE_DIRECTIONS = ("up", "down", "flat")
+JUDGE_TRIAGE_CAP = 3000            # about 18 days of flat-book runs at ~165 a day
+
+
+def _unit(value: Any) -> Optional[float]:
+  try:
+    val = float(value)
+  except (TypeError, ValueError):
+    return None
+  return round(max(0.0, min(1.0, val)), 4) if math.isfinite(val) else None
+
+
+def _judge_answer(value: Any) -> Optional[Dict[str, Any]]:
+  """One backend's answer inside a judge stamp, whitelisted: probabilities, support, spread, model, latency."""
+  if not isinstance(value, dict):
+    return None
+  probs = value.get("p") if isinstance(value.get("p"), dict) else {}
+  p = {k: _unit(probs.get(k)) for k in JUDGE_DIRECTIONS if _unit(probs.get(k)) is not None}
+  if len(p) != len(JUDGE_DIRECTIONS):
+    return None
+  try:
+    support = float(value.get("s"))
+  except (TypeError, ValueError):
+    return None
+  if not math.isfinite(support):
+    return None
+  out: Dict[str, Any] = {"p": p, "s": round(max(-1.0, min(1.0, support)), 4)}
+  spread = _unit(value.get("spread"))
+  if spread is not None:
+    out["spread"] = spread
+  for key, limit in (("model", 80), ("build", 16)):
+    text = str(value.get(key) or "").strip()[:limit]
+    if text:
+      out[key] = text
+  try:
+    ms = int(float(value.get("ms")))
+    if 0 <= ms < 600_000:
+      out["ms"] = ms
+  except (TypeError, ValueError):
+    pass
+  return out
+
+
+def sanitize_judge_stamp(value: Any) -> Optional[Dict[str, Any]]:
+  """The Judge's read of one direction call (src/judge.py), whitelisted for the probe and the trade record.
+
+  ``h`` is the horizon the question asked about (the call is scored at exactly that horizon), ``p`` the
+  order-averaged up / down / flat probabilities, ``s`` the support for the call's own side (P(side) minus
+  P(opposite)), ``bench`` whether the call's side was stood aside when it was made, ``img`` how many chart
+  images it read and ``factor`` the size factor it applied (1.0 unless JUDGE_MODE=live acted). ``c`` is the
+  control backend's answer, when one is configured. Anything else is dropped; a malformed stamp is None.
+  """
+  if not isinstance(value, dict):
+    return None
+  try:
+    horizon = int(value.get("h"))
+  except (TypeError, ValueError):
+    return None
+  if horizon not in (5, 15, 60, 240):
+    return None
+  out = _judge_answer(value)
+  control = _judge_answer(value.get("c"))
+  if out is None and control is None:
+    return None
+  stamp: Dict[str, Any] = {"h": horizon, **(out or {})}
+  if control is not None:
+    stamp["c"] = control
+  if isinstance(value.get("bench"), bool):
+    stamp["bench"] = value["bench"]
+  try:
+    images = int(value.get("img") or 0)
+    if 0 < images <= 16:
+      stamp["img"] = images
+  except (TypeError, ValueError):
+    pass
+  factor = _unit(value.get("factor"))
+  if factor is not None and factor > 0:
+    stamp["factor"] = factor
+  return stamp
+
+
 def _positive_leverage(value: Any) -> Optional[float]:
   """A usable leverage (finite, > 0, <= 200) rounded to 2 dp, else None. Never raises."""
   try:
@@ -582,6 +663,24 @@ def _normalize_trader(value: Any) -> str:
 def _probe_trader(row: Any) -> str:
   ctx = row.get("entryContext") if isinstance(row, dict) else None
   return _normalize_trader(ctx.get("trader") if isinstance(ctx, dict) else None)
+
+
+def _repeat_in(probes: list, symbol: str, position_side: str, family: str, trader: str, ts: int,
+               gap: float) -> bool:
+  """True when ``probes`` already hold the same call (symbol, side, family, trader) less than ``gap`` seconds
+  before ``ts``. The ONE repeat rule: ``record_signal_probe`` skips on it and ``probe_would_repeat`` asks it."""
+  if not (gap > 0 and math.isfinite(gap)):
+    return False
+  for prev in reversed(probes):
+    if not isinstance(prev, dict):
+      continue
+    if ts - int(prev.get("ts") or 0) >= gap:
+      break                      # rows are chronological: nothing older can be within the gap
+    prev_ctx = prev.get("entryContext") if isinstance(prev.get("entryContext"), dict) else {}
+    if (prev.get("symbol") == symbol and prev_ctx.get("positionSide") == position_side
+        and _probe_family(prev) == family and _probe_trader(prev) == trader):
+      return True
+  return False
 
 
 def _earliest_trader_ts(data: Dict[str, Any], trader: Any) -> Optional[int]:
@@ -1728,6 +1827,31 @@ class MemoryStore:
       status = self._read().get("jev_status")
     return copy.deepcopy(status) if isinstance(status, dict) else {}
 
+  def set_jev_archive(self, report: Dict[str, Any]) -> bool:
+    """Freeze the archived dual run's final report (``jev.dual_run_report`` in JEV_MODE=archived). Never raises.
+
+    Saved once and then only read: retention keeps trimming the LLM's probes per family, so recomputing the
+    window every publish would let the final record drift as old evidence is evicted.
+    """
+    try:
+      clean = json.loads(json.dumps(report, default=str))
+      if not isinstance(clean, dict):
+        return False
+      with self._lock:
+        data = self._read()
+        data["jev_archive"] = clean
+        self._write(data)
+      return True
+    except Exception as exc:
+      logger.warning("JEV archive not recorded (%s)", exc)
+      return False
+
+  def jev_archive(self) -> Dict[str, Any]:
+    """The frozen final report of the archived dual run ({} until it is frozen)."""
+    with self._lock:
+      archive = self._read().get("jev_archive")
+    return copy.deepcopy(archive) if isinstance(archive, dict) else {}
+
   def trader_for_order(self, order_id: Any = None, client_oid: Any = None) -> Optional[str]:
     """Which trader placed an entry order (its trade record's ``entryContext.trader``), or None if unknown."""
     oid, coid = str(order_id or "").strip(), str(client_oid or "").strip()
@@ -2246,6 +2370,7 @@ class MemoryStore:
     min_gap_sec: float = 0.0,
     build: Any = None,
     trader: Any = None,
+    judge: Any = None,
   ) -> bool:
     """Record a DIRECTION CALL for edge measurement, whether or not it becomes an order.
 
@@ -2313,6 +2438,10 @@ class MemoryStore:
     ``trader`` names who made the call ('llm' by default, not written; 'jev' for the dual run). A Jev row
     lives in its own retention bucket and is returned only by ``signal_probes(trader='jev')``, so it can
     never move, or evict, the LLM's verdicts — and vice versa.
+
+    ``judge`` is the Judge's blind read of this call (``sanitize_judge_stamp``), stored as ``judge`` so
+    ``judge.call_scoreboard`` can score it on the same settled returns as the stated confidence. Recorded
+    only; no verdict reads it.
     """
     try:
       px = float(market_price)
@@ -2371,6 +2500,9 @@ class MemoryStore:
         for item in gates_passed
         if isinstance(item, dict) and item.get("gate") in SCORED_GATES
       ]
+    judge_stamp = sanitize_judge_stamp(judge)
+    if judge_stamp:
+      ctx["judge"] = judge_stamp
     row = {
       "symbol": _normalize_symbol(symbol),
       "ts": int(time.time()),
@@ -2383,21 +2515,93 @@ class MemoryStore:
     with self._lock:
       data = self._read()
       probes = data.setdefault("signal_probes", [])
-      if gap > 0 and math.isfinite(gap):
-        family = _probe_family(row)
-        for prev in reversed(probes):
-          if not isinstance(prev, dict):
-            continue
-          if row["ts"] - int(prev.get("ts") or 0) >= gap:
-            break                      # rows are chronological: nothing older can be within the gap
-          prev_ctx = prev.get("entryContext") if isinstance(prev.get("entryContext"), dict) else {}
-          if (prev.get("symbol") == row["symbol"] and prev_ctx.get("positionSide") == position_side
-              and _probe_family(prev) == family and _probe_trader(prev) == trader_name):
-            return False
+      if _repeat_in(probes, row["symbol"], position_side, _probe_family(row), trader_name, row["ts"], gap):
+        return False
       probes.append(row)
       data["signal_probes"] = _trim_probes_per_family(probes)
       self._write(data)
     return True
+
+  def probe_would_repeat(self, symbol: Any, side: Any, setup_family: Any, min_gap_sec: float,
+                         trader: Any = None) -> bool:
+    """Would ``record_signal_probe`` skip this call as a repeat right now? The SAME rule (``_repeat_in``), asked
+    before a caller spends money on a call that will not be stored (the Judge's second opinion). Never raises."""
+    try:
+      gap = float(min_gap_sec or 0.0)
+      s = str(side or "").lower()
+      position_side = "long" if s in ("buy", "long") else ("short" if s in ("sell", "short") else None)
+      if not position_side or not (gap > 0 and math.isfinite(gap)):
+        return False
+      family = str(setup_family or "other").strip().lower() or "other"
+      with self._lock:
+        probes = self._read().get("signal_probes") or []
+        return _repeat_in(probes, _normalize_symbol(symbol), position_side, family,
+                          _normalize_trader(trader), int(time.time()), gap)
+    except Exception:
+      return False
+
+  def calls_since(self, since_ts: Any, trader: Any = None) -> Dict[str, int]:
+    """Direction calls ``trader`` (default the LLM) put on record since ``since_ts``: stored signal probes and
+    gate refusals. The Judge's run-triage label ("did this run add evidence?"). Never raises."""
+    out = {"probes": 0, "gateRefusals": 0}
+    try:
+      since = int(float(since_ts))
+      name = _normalize_trader(trader)
+      with self._lock:
+        data = self._read()
+      for row in data.get("signal_probes") or []:
+        if isinstance(row, dict) and int(row.get("ts") or 0) >= since and _probe_trader(row) == name:
+          out["probes"] += 1
+      for row in data.get("gate_probes") or []:
+        ctx = row.get("entryContext") if isinstance(row, dict) else None
+        if (isinstance(ctx, dict) and ctx.get("gateProbe") == "refusal" and int(row.get("ts") or 0) >= since
+            and _probe_trader(row) == name):
+          out["gateRefusals"] += 1
+    except Exception as exc:
+      logger.warning("JUDGE: calls since %s unreadable (%s)", since_ts, exc)
+    return out
+
+  def record_judge_triage(self, row: Dict[str, Any]) -> Optional[str]:
+    """Append one run-triage answer (src/judge.py) and return its id, or None. Capped at JUDGE_TRIAGE_CAP rows,
+    newest kept. Never raises."""
+    try:
+      clean = json.loads(json.dumps(row, default=str))
+      if not isinstance(clean, dict):
+        return None
+      clean["id"] = f"{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}"
+      with self._lock:
+        data = self._read()
+        rows = [r for r in data.get("judge_triage") or [] if isinstance(r, dict)]
+        rows.append(clean)
+        data["judge_triage"] = rows[-JUDGE_TRIAGE_CAP:]
+        self._write(data)
+      return clean["id"]
+    except Exception as exc:
+      logger.warning("JUDGE: triage answer not recorded (%s)", exc)
+      return None
+
+  def settle_judge_triage(self, row_id: Any, outcome: Dict[str, Any]) -> bool:
+    """Attach what the run actually did to its triage answer. Never raises."""
+    try:
+      clean = json.loads(json.dumps(outcome, default=str))
+      with self._lock:
+        data = self._read()
+        for row in reversed(data.get("judge_triage") or []):
+          if isinstance(row, dict) and row.get("id") == row_id:
+            row["outcome"] = clean
+            self._write(data)
+            return True
+      return False
+    except Exception as exc:
+      logger.warning("JUDGE: triage outcome not recorded (%s)", exc)
+      return False
+
+  def judge_triage(self, limit: int = 0) -> list[Dict[str, Any]]:
+    """Run-triage answers, oldest first (deep copies). ``limit=0`` = all retained."""
+    with self._lock:
+      rows = [copy.deepcopy(r) for r in (self._read().get("judge_triage") or []) if isinstance(r, dict)]
+    lim = int(limit or 0)
+    return rows if lim <= 0 else rows[-lim:]
 
   @staticmethod
   def _gate_probe_row(symbol: Any, side: Any, market_price: Any, *, kind: str, gates: list,

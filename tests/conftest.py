@@ -34,3 +34,11 @@ TEST_REQUIRED_ENV = {
   "COINS": "BTC-USDT",
 }
 os.environ.update(TEST_REQUIRED_ENV)
+
+# The judge (src/judge.py) is a network client: it is only ever built in main.py, but pin it off for the
+# whole session anyway, so no test can reach a real decision endpoint through a config default. Tests of the
+# judge itself build one explicitly, on a fake transport.
+os.environ["JUDGE_MODE"] = "off"
+for _judge_var in ("JUDGE_ENDPOINT", "JUDGE_API_KEY", "JUDGE_MODEL", "JUDGE_CONTROL_ENDPOINT",
+                   "JUDGE_CONTROL_API_KEY", "JUDGE_CONTROL_MODEL"):
+  os.environ[_judge_var] = ""

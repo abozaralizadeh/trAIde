@@ -467,7 +467,10 @@ class TestMarketStateForTheModel:
     assert inspect.signature(_agent_mod.run_trading_agent).parameters["market_state"].default is None
     # build_tools ctx (entry + probe stamps); build_stamp is filled once the prompt is final (buildinfo.py).
     assert "market_state=market_state,\n    build_stamp=build_stamp,\n" in src
-    assert "funding_clock=funding_clock,\n  ))" in src         # the hand-close hold reads the same clock
+    # the hand-close hold reads the same clock, inside the build_tools ctx (before its closing brackets)
+    tools_ctx = src[src.index("_tools = build_tools(SimpleNamespace("):]
+    tools_ctx = tools_ctx[:tools_ctx.index("\n  ))")]
+    assert "funding_clock=funding_clock," in tools_ctx and "judge=judge," in tools_ctx
     assert src.index("build_stamp.update(_build_stamp_for(instructions))") < src.index('name="Trading Agent"')
     shown = src.index('user_state_obj["marketState"] = _ms_block')
     assert src.index("user_state_obj = json.loads(user_state)") < shown < src.index(

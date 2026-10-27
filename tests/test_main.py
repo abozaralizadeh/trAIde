@@ -1360,7 +1360,10 @@ class TestMarketStateClock:
     assert src.index("protection_actions = protection.run(snapshot)") < refresh
     assert src.index("_score_exit_probe_stacks(memory, _measure_client, protection.cfg") < refresh
     assert refresh < src.index("agent_task = asyncio.create_task(_run_in_daemon_thread(")
-    assert "market_state=_market_state.current,\n      ))" in src
+    call = src[src.index("agent_task = asyncio.create_task(_run_in_daemon_thread("):]
+    call = call[:call.index("\n      ))")]
+    assert "market_state=_market_state.current," in call
+    assert "judge=judge," in call and "triggers=list(agent_triggers)," in call
 
 
 # ── Gate scoreboard: settled state rows fold in the poll loop; one report-only line an hour ─────────

@@ -1379,7 +1379,7 @@ class TestPerTraderHoldingMix:
     assert 'state["family_horizon_weights_jev"] = _jev_weights' in agent_src
     assert 'family_horizons=safe_family_horizons(memory, trader="jev"), family_horizon_weights=_jev_weights' in agent_src
     assert 'safe_family_horizons(memory, trader="jev")' in inspect.getsource(jev._manage_positions)
-    report = inspect.getsource(jev.dual_run_report)
+    report = inspect.getsource(jev._report)
     assert "family_horizons=safe_family_horizons(memory, trader=name)" in report
     assert "family_horizon_weights=safe_family_horizon_weights(memory, trader=name)" in report
 
@@ -1469,7 +1469,7 @@ class TestDualRunWindow:
     assert jev._t_of({"t_stat": 1.4, "net_of_cost_pct": 9.0, "stderr_pct": 1.0}) == pytest.approx(1.4)
     assert jev._t_of({"net_of_cost_pct": 0.3, "stderr_pct": 0.0}) is None and jev._t_of(None) is None
     import inspect
-    assert '"tStat": _r(_t_of(row), 2)' in inspect.getsource(jev.dual_run_report)
+    assert '"tStat": _r(_t_of(row), 2)' in inspect.getsource(jev._report)
 
 
 # ── the head-to-head panel's data: a race per trader, named by model, t per horizon ──────────────────
@@ -1525,14 +1525,14 @@ class TestHeadToHeadData:
 
   def test_every_horizon_carries_its_t(self):
     import inspect
-    assert '"t": _r(_t_of(v), 2)' in inspect.getsource(jev.dual_run_report)
+    assert '"t": _r(_t_of(v), 2)' in inspect.getsource(jev._report)
 
   def test_one_account_rule_for_the_dashboard_and_the_race(self):
     import inspect
     from src.dashboard_publisher import DashboardPublisher
     from src.edge import account_pct
     assert "return account_pct(d)" in inspect.getsource(DashboardPublisher._account_pct)
-    assert "account_pct(c)" in inspect.getsource(jev.dual_run_report)
+    assert "account_pct(c)" in inspect.getsource(jev._report)
     row = {"pnl": 0.30393751, "entryContext": {"sizing": {"equityUsd": 75.4044}}}
     assert account_pct(row) == pytest.approx(0.4031, abs=1e-4)
     for bad in ({"pnl": float("nan"), "entryContext": {"sizing": {"equityUsd": 75.0}}},
@@ -1582,3 +1582,94 @@ class TestHandCloseInsideACodeHold:
   def test_the_close_goes_through_otherwise(self, tmp_path, kw):
     out = self._close(self._held(tmp_path, **kw))
     assert "holdUntil" not in out and "hold until" not in str(out.get("reason", "")), out
+
+
+# ── the experiment is over: a dead pass is an error, and JEV_MODE=archived keeps the final record (Oct 27) ──
+class TestFailedPassesAndArchive:
+  """Oct 22-27: TypeSafe answered 402 (no credits) on every call for five days. The pass health still read
+  "ok" and the error rows pushed every real answer out of the 400-row log. Jev was then archived."""
+
+  def test_a_pass_where_every_call_fails_is_an_error_and_leaves_the_answer_log_alone(self, tmp_path, caplog):
+    m = MemoryStore(str(tmp_path / "m.json"))
+    _run(_cfg("shadow"), _Tools({}), m, _Client({"SOL-USDT": ("long", 0.7)}))
+    good = m.jev_decisions(limit=0)
+    assert len(good) == 3 and m.jev_status()["state"] == "ok"
+    dead = _Client({}, raise_for={"BTC-USDT", "ETH-USDT", "SOL-USDT"})
+    with caplog.at_level("WARNING", logger="src.jev"):
+      _run(_cfg("shadow"), _Tools({}), m, dead)
+      _run(_cfg("shadow"), _Tools({}), m, dead)
+    st = m.jev_status()
+    assert st["state"] == "error" and st["reason"].startswith("every call failed") and "boom" in st["reason"]
+    assert jev.public_status(st)["state"] == "error"
+    assert m.jev_decisions(limit=0) == good                                  # the real answers are still there
+    assert sum("dual run is failing" in r.getMessage() for r in caplog.records) == 1   # once per outage
+
+  def test_one_failed_call_in_a_working_pass_is_still_recorded(self, tmp_path):
+    m = MemoryStore(str(tmp_path / "m.json"))
+    _run(_cfg("shadow"), _Tools({}), m, _Client({"SOL-USDT": ("long", 0.7)}, raise_for={"BTC-USDT"}))
+    assert m.jev_status()["state"] == "ok"
+    assert [r["outcome"] for r in m.jev_decisions(limit=0) if r["symbol"] == "BTC-USDT"] == ["error"]
+
+  def test_archived_is_a_valid_mode_that_runs_nothing(self, tmp_path, monkeypatch):
+    from src.config import JEV_MODES, load_config
+    monkeypatch.setenv("JEV_MODE", "archived")
+    assert "archived" in JEV_MODES and load_config().jev.mode == "archived"
+    m = MemoryStore(str(tmp_path / "m.json"))
+    client = _Client({"SOL-USDT": ("long", 0.7)})
+    out = _run(_cfg("archived"), _Tools({}), m, client)
+    assert out["asked"] == 0 and client.calls == [] and m.jev_status() == {} and m.jev_decisions(limit=0) == []
+    line = jev.startup_line(_cfg("archived"))
+    assert "archived" in line and "no TypeSafe calls" in line
+
+  @staticmethod
+  def _at(m, ts):
+    """Stamp the newest probe with ``ts`` and settle it (a call only counts once the market has answered)."""
+    data = m._read()
+    data["signal_probes"][-1]["ts"] = ts
+    data["signal_probes"][-1]["entryContext"]["signalProbe"] = {"m5": 100.2, "m15": 100.5, "m60": 101.0, "m240": 101.5}
+    m._write(data)
+
+  def test_the_archive_is_jevs_own_window_frozen_once(self, tmp_path):
+    m = MemoryStore(str(tmp_path / "m.json"))
+    now = int(time.time())
+    t0, t1 = now - 10 * 86400, now - 4 * 86400
+    m.record_signal_probe("SOL-USDT", "buy", 100.0, "continuation", trader="jev")
+    self._at(m, t0)
+    m.record_signal_probe("ETH-USDT", "sell", 100.0, "continuation", trader="jev")
+    self._at(m, t1)                                                          # Jev's last call
+    m.record_jev_decisions([{"symbol": "ETH-USDT", "outcome": "error", "detail": "402", "ts": now - 60}])
+    m.record_signal_probe("BTC-USDT", "buy", 100.0, "fade_extreme")          # the LLM, inside the window
+    self._at(m, t0 + 3600)
+    m.record_signal_probe("BTC-USDT", "sell", 100.0, "fade_extreme")         # the LLM, after Jev stopped
+    self._at(m, now - 3600)
+    TestHeadToHeadData._close(m, "ORCA-USDT", t0 + 7200, 0.30, 0.71)         # the LLM's, inside
+    TestHeadToHeadData._close(m, "NMR-USDT", now - 1800, -0.20, -1.0)        # the LLM's, after the stop
+    rep = jev.dual_run_report(m, _cfg("archived"), cost_pct=0.0016)
+    assert rep["mode"] == "archived" and "status" not in rep
+    arc = rep["archived"]
+    assert (arc["since"], arc["until"]) == (t0, t1) and arc["days"] == 6.0    # the 402 error row is not activity
+    assert rep["traders"]["jev"]["calls"] == 2 and rep["traders"]["llm"]["calls"] == 1
+    assert rep["traders"]["llm"]["closes"] == 1 and rep["traders"]["llm"]["sumR"] == 0.71
+    assert rep["outcomes"] == {} and rep["recent"] == []                     # error rows are not answers
+    assert m.jev_archive()["archived"] == arc
+    # Frozen: later evidence, a different cost or an evicted probe never move the final record.
+    m.record_signal_probe("BTC-USDT", "buy", 100.0, "fade_extreme")
+    data = m._read()
+    data["signal_probes"] = data["signal_probes"][1:]
+    m._write(data)
+    assert jev.dual_run_report(m, _cfg("archived"), cost_pct=0.5) == m.jev_archive()
+
+  def test_an_archive_without_a_record_is_just_the_mode(self, tmp_path):
+    m = MemoryStore(str(tmp_path / "m.json"))
+    assert jev.dual_run_report(m, _cfg("archived"), cost_pct=0.0016) == {"mode": "archived"}
+    assert m.jev_archive() == {}
+
+  def test_the_archive_is_ratios_only(self, tmp_path):
+    m = MemoryStore(str(tmp_path / "m.json"))
+    now = int(time.time())
+    m.record_signal_probe("SOL-USDT", "buy", 100.0, "continuation", trader="jev")
+    self._at(m, now - 86400)
+    TestHeadToHeadData._close(m, "NMR-USDT", now - 3600, 0.18, 0.64, trader="jev", equity=75.0)
+    rep = jev.dual_run_report(m, _cfg("archived"), cost_pct=0.0016)
+    assert rep["traders"]["jev"]["closes"] == 1
+    assert "equity" not in json.dumps(rep).lower() and "75.0" not in json.dumps(rep)

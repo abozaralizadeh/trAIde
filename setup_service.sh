@@ -268,6 +268,57 @@ PYEOF
 
 resettle_probes_if_needed
 
+# ---------------------------------------------------------------------------
+# Jev archive (one-time .env change, 2026-10-27).
+#
+# The Jev dual run ended: no edge after 22 days, and TypeSafe had been answering 402 (no credits) since
+# Oct 22. JEV_MODE=archived stops every Jev call and keeps its final record on the dashboard as a stopped
+# experiment. This sets it ONCE: it writes a timestamped .env.bak-* (git-ignored, same permissions),
+# replaces any JEV_MODE line with JEV_MODE=archived and leaves a marker comment, so a later deploy never
+# touches JEV_MODE again (set it to anything you like afterwards). Runs as the service user so the
+# file keeps its owner. A failure never blocks the deploy. SKIP_JEV_ARCHIVE=1 skips it.
+# ---------------------------------------------------------------------------
+SKIP_JEV_ARCHIVE="${SKIP_JEV_ARCHIVE:-0}"
+
+archive_jev_once() {
+  local env_file="$PROJECT_ROOT/.env"
+  if [[ "$SKIP_JEV_ARCHIVE" == "1" ]]; then
+    echo "Jev archive: skipped (SKIP_JEV_ARCHIVE=1)."
+    return 0
+  fi
+  if [[ ! -f "$env_file" ]]; then
+    echo "Jev archive: no .env yet, nothing to change."
+    return 0
+  fi
+  if grep -q "^# jev-archived-by-setup" "$env_file"; then
+    echo "Jev archive: already applied (JEV_MODE is yours to set now)."
+    return 0
+  fi
+  if ! run_as_service_user "$VENV_PATH/bin/python" - "$env_file" <<'PYEOF'
+import re, shutil, sys, time
+path = sys.argv[1]
+with open(path, encoding="utf-8") as fh:
+  lines = fh.read().splitlines()
+backup = f"{path}.bak-{time.strftime('%Y%m%d-%H%M%S')}"
+shutil.copy2(path, backup)
+pattern = re.compile(r"^\s*(export\s+)?JEV_MODE\s*=")
+old = [line for line in lines if pattern.match(line)]
+was = old[-1].split("=", 1)[1].strip().strip("\"'") if old else "unset (off)"
+lines = [line for line in lines if not pattern.match(line)]
+lines += ["", f"# jev-archived-by-setup {time.strftime('%Y-%m-%d')}: the Jev dual run ended on 2026-10-27 "
+              f"(docs/analysis/2026-10-27-market-and-next-decision-model.md). It was: {was}",
+          "JEV_MODE=archived"]
+with open(path, "w", encoding="utf-8") as fh:          # same file, so owner and permissions stay
+  fh.write("\n".join(lines) + "\n")
+print(f"Jev archive: JEV_MODE=archived (it was {was}). Backup: {backup}")
+PYEOF
+  then
+    echo "WARNING: could not update $env_file; set JEV_MODE=archived there by hand." >&2
+  fi
+}
+
+archive_jev_once
+
 cat > "$UNIT_PATH" <<EOF
 [Unit]
 Description=trAIde Trading Agent (Gunicorn)
@@ -304,5 +355,14 @@ if $SERVICE_EXISTS; then
 else
   echo "Service created and started."
 fi
+
+# The judge (src/judge.py, JUDGE_MODE): one live round trip so a deploy says whether the Decisions endpoint
+# answers (it only exists where gpt-6-luna is deployed, not in East US 2). Costs a fraction of a cent,
+# never prints a key, never blocks the deploy. SKIP_JUDGE_SMOKE=1 skips it.
+if [[ "${SKIP_JUDGE_SMOKE:-0}" != "1" ]]; then
+  (cd "$PROJECT_ROOT" && run_as_service_user env TRAIDE_WSGI_AUTOSTART=0 "$VENV_PATH/bin/python" -m scripts.judge_smoke) \
+    || echo "WARNING: the judge did not answer. The bot runs fine without it; see the line above and JUDGE_* in .env.example." >&2
+fi
+
 echo "Logs: journalctl -u ${SERVICE_NAME}.service -f"
 echo "Tip: DEPS_ONLY=1 bash setup_service.sh syncs dependencies without touching the unit."

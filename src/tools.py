@@ -84,6 +84,13 @@ from .edge import (
   passive_distance_atr,
 )
 from .buildinfo import sanitize_build
+from .jev import build_context as jev_build_context
+from .judge import (
+  CHART_FRAMES as _JUDGE_CHART_FRAMES,
+  call_horizon as judge_call_horizon,
+  call_scoreboard as judge_call_scoreboard,
+  live_size_factor as judge_live_size_factor,
+)
 from .memory import SCORED_GATES, sanitize_market_state
 from .utils import SPOT_DUST_VALUE_USD, normalize_symbol as _normalize_symbol
 from .agent import (
@@ -159,6 +166,9 @@ class _SpotSymbolCache:
 
 
 _SPOT_SYMBOLS = _SpotSymbolCache()
+
+# The intervals the judge draws charts from (src/judge.py CHART_FRAMES); bars are kept only when a judge runs.
+JUDGE_CHART_INTERVALS = tuple(frame[0] for frame in _JUDGE_CHART_FRAMES)
 
 
 def normalize_futures_side(side: str) -> str | None:
@@ -839,8 +849,62 @@ def build_tools(ctx: SimpleNamespace) -> SimpleNamespace:
       _runtime_futures_pending[_oid] = dict(_o)
 
   # The latest full analyze_market_context result per symbol this run, for code consumers that must see
-  # exactly what the model saw (the Jev dual run decides on these). Read-only copies go out.
-  _analysis_cache: Dict[str, Dict[str, Any]] = {}
+  # exactly what the model saw (the Jev dual run decides on these). Read-only copies go out. (A test may seed it
+  # through ctx.analysis_cache; a run never passes one.)
+  _analysis_cache: Dict[str, Dict[str, Any]] = (
+    ctx.analysis_cache if isinstance(getattr(ctx, "analysis_cache", None), dict) else {}
+  )
+
+  # The Judge (src/judge.py), built once in main.py: a blind second opinion on each of the LLM's direction
+  # calls. None in tests and with JUDGE_MODE=off. Its answer is recorded on the call's probe; only
+  # JUDGE_MODE=live can act on it, and only by shrinking a call its own record proves it should.
+  _judge = getattr(ctx, "judge", None)
+  # Closed candles [open, high, low, close] per symbol and interval from this run's analyses, kept only for the
+  # judge's chart images (the model's analysis output is unchanged).
+  _chart_bars: Dict[str, Dict[str, list]] = {}
+  _judge_board: Dict[str, Any] = {}
+
+  def _judge_cost() -> float:
+    edge = _edge_state() or {}
+    return float((edge.get("signal_edge") or {}).get("cost_pct") or 0.0) or 2 * float(fees.get("futures_taker", 0.0006))
+
+  def _judge_factor(stamp: Dict[str, Any] | None) -> float:
+    """The judge's size factor for this call (1.0 unless its low band is proven to lose). Scored once per run.
+    Total: a failure is 1.0."""
+    if _judge is None or not stamp:
+      return 1.0
+    try:
+      if "v" not in _judge_board:
+        _judge_board["v"] = judge_call_scoreboard(memory.signal_probes(limit=0), cost_pct=_judge_cost())
+      return judge_live_size_factor(stamp, _judge_board["v"], explore_factor=cfg.edge.explore_unproven_family_factor)
+    except Exception as exc:
+      logger.warning("JUDGE: size factor unavailable (%s), using 1.0", exc)
+      return 1.0
+
+  async def _judge_stamp(spot_symbol: str, side_lower: str, family: str | None, repeat_gap: float,
+                         bench: bool) -> Dict[str, Any] | None:
+    """The judge's blind read of this call, or None. Total: a failure costs the stamp, never the order."""
+    if _judge is None or not getattr(_judge, "active", False):
+      return None
+    try:
+      if memory.probe_would_repeat(spot_symbol, side_lower, family, repeat_gap):
+        return None              # the probe will not be stored, so the answer would have nowhere to go
+      entry = _analysis_cache.get(spot_symbol) or {}
+      analysis = entry.get("result") if isinstance(entry, dict) else None
+      if not isinstance(analysis, dict):
+        return None
+      stamp = await _judge.judge_call(
+        symbol=spot_symbol, side=side_lower, cost_pct=_judge_cost(),
+        horizon_min=judge_call_horizon(family, (_edge_state() or {}).get("family_horizon_weights")),
+        analysis=analysis, context=jev_build_context(memory, spot_symbol, market_state=_market_state_now()),
+        bars=_chart_bars.get(spot_symbol), bench=bench,
+      )
+      if stamp:
+        stamp["factor"] = _judge_factor(stamp)
+      return stamp
+    except Exception as exc:
+      logger.warning("JUDGE: no second opinion on %s %s (%s)", spot_symbol, side_lower, exc)
+      return None
 
   def _order_flag(value: Any) -> bool:
     return value is True or str(value or "").strip().lower() in {"1", "true", "yes"}
@@ -2814,6 +2878,11 @@ def build_tools(ctx: SimpleNamespace) -> SimpleNamespace:
                     **_retry_fields(quality_failures)}
           continue
         df = candles_to_dataframe(candles, interval=iv, as_of=end_at, closed_only=True)
+        if _judge is not None and iv in JUDGE_CHART_INTERVALS:
+          try:
+            _chart_bars.setdefault(symbol, {})[iv] = df[["open", "high", "low", "close"]].tail(120).values.tolist()
+          except Exception:
+            _chart_bars.get(symbol, {}).pop(iv, None)
         snapshot = summarize_interval(df, iv)
         snapshot["rows"] = len(df)
         snapshot["source"] = market_source
@@ -4689,6 +4758,12 @@ def build_tools(ctx: SimpleNamespace) -> SimpleNamespace:
       or _edge_state().get("family_horizon_weights"),
       _family_fl,
     )
+    # A second opinion on the LLM's call (src/judge.py), asked BLIND to its side, family and confidence and
+    # recorded on the probe, so it is scored on the same settled return as the stated confidence. Before the
+    # stand-aside on purpose: calls on benched sides are judged too (that is the evidence on whether the judge
+    # could ever help re-open one). Not for a second trader's calls, not in a dry run.
+    _judge_fl = (await _judge_stamp(spot_symbol, side_lower, _family_fl, _repeat_gap_fl, bool(_stake_fl["standAside"]))
+                 if trader is None and not dry_run else None)
     _probe_repeat_fl = False
     _probe_stored_fl: Any = False
     try:
@@ -4710,6 +4785,7 @@ def build_tools(ctx: SimpleNamespace) -> SimpleNamespace:
         # (The prompt hash is the LLM's prompt, so a second trader's call carries none.)
         build=_build_for(trader),
         trader=_trader_name(trader),
+        judge=_judge_fl,
         **_xm_stamp_fl,
       )
       if _probe_stored_fl is False and _repeat_gap_fl > 0:
@@ -4763,6 +4839,16 @@ def build_tools(ctx: SimpleNamespace) -> SimpleNamespace:
         "sizeScale": round(_atr_scale_fl, 3),
         "livePrice": current_price,
       }
+
+    # JUDGE (live only): a call in the judge's low band, while its own record proves that band loses, trades at
+    # the explore size. It joins the WORSE-of rule with the soft stack and the family factor (never a product,
+    # never above 1, never a refusal). In shadow the factor is only recorded on the probe.
+    _judge_scale_fl = float((_judge_fl or {}).get("factor") or 1.0)
+    if getattr(_judge, "live", False) and _judge_scale_fl < 1.0:
+      _atr_scale_fl = _vol_scale_fl * min(_quality_fl, _family_scale_fl, _judge_scale_fl) * _trader_size_scale(trader)
+      logger.info("JUDGE SIZE: futures limit %s %s in the judge's proven-losing low band (support %.2f) → "
+                  "factor %.2f, size %.0f%%", spot_symbol, side_lower, float(_judge_fl.get("s") or 0.0),
+                  _judge_scale_fl, _atr_scale_fl * 100)
 
     # Noise floor on the bracket, applied BEFORE tick rounding, the RR gate and sizing, so the whole
     # chain prices the stop the trade will actually rest on. The target scales with the stop, so the
@@ -5049,6 +5135,8 @@ def build_tools(ctx: SimpleNamespace) -> SimpleNamespace:
       # The MARKET this entry was taken in (see analytics.market_state) — carried to the exit probe so
       # the trail's record can be split by market state (edge.exit_discipline_stats.trailByMarketState).
       "marketState": _market_state_fl,
+      # The judge's blind read of this call (src/judge.py), the same stamp as on its probe. Report-only.
+      "judge": _judge_fl,
       # Stop geometry actually used, so post-trade review can tell a noise-floored stop from the
       # model's original and judge whether the floor is set where it needs to be.
       "stopAtrMult": (
