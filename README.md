@@ -773,8 +773,8 @@ OTLP export for Azure Monitor is supported via `OTEL_EXPORTER_OTLP_ENDPOINT` and
 |----------|---------|-------------|
 | `JUDGE_MODE` | `shadow` | `off` \| `shadow` (record and score only) \| `live` (acts, but only once its own record proves it: shrink-only sizing, triage skips inside the miss budget) |
 | `JUDGE_BACKEND` | `openai` | `openai` = Azure OpenAI Decisions API (`/openai/v1/decisions`, gpt-6-luna, labels + chart images) \| `microsoft` = Microsoft-Decision-1 (`/providers/microsoft/v1/systemone`, text only) |
-| `JUDGE_ENDPOINT` / `JUDGE_API_KEY` / `JUDGE_MODEL` | empty | Empty = the trading agent's `AZURE_OPENAI_ENDPOINT` / `AZURE_OPENAI_API_KEY` / `AZURE_OPENAI_DEPLOYMENT`. The Decisions API needs a gpt-6-luna deployment, and not in East US 2 |
-| `JUDGE_CONTROL_ENDPOINT` / `JUDGE_CONTROL_API_KEY` / `JUDGE_CONTROL_MODEL` | empty | Optional control: the same questions to a second backend (`JUDGE_CONTROL_BACKEND`, default `microsoft`). Off while the endpoint is empty |
+| `JUDGE_ENDPOINT` / `JUDGE_API_KEY` / `JUDGE_MODEL` | empty | Empty = the trading agent's `AZURE_OPENAI_ENDPOINT` / `AZURE_OPENAI_API_KEY` / `AZURE_OPENAI_DEPLOYMENT`. The Decisions API needs a gpt-6-luna deployment, and not in East US 2. An APIM gateway in front of the trader may not expose `/openai/v1/decisions` (401 "Principal does not have access to API/Operation"), so point these at one resource directly (`https://<resource>.openai.azure.com`) |
+| `JUDGE_CONTROL_ENDPOINT` / `JUDGE_CONTROL_API_KEY` / `JUDGE_CONTROL_MODEL` | empty | Optional control: the same questions to a second backend (`JUDGE_CONTROL_BACKEND`, default `microsoft`). Off while the endpoint is empty. For Microsoft-Decision-1 use `https://<foundry-resource>.services.ai.azure.com` and the deployment name (e.g. `Decision-1`) |
 | `JUDGE_TIMEOUT_SEC` | `4` | Per request. The order path waits at most this long for a second opinion, then goes on without one |
 | `JUDGE_CALLS` / `JUDGE_TRIAGE` | `true` | The two jobs, separately |
 | `JUDGE_CHART_IMAGES` | `true` | openai backend: send 15m / 1h / 4h candle charts with the labels |

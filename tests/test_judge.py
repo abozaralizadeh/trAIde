@@ -211,6 +211,13 @@ class TestTheWire:
     ms = {"answers": {"move_0": {"type": "choice", "probabilities": {"up": 0.1, "down": 0.9}},
                       "calls": {"type": "noul", "probabilities": {"true": 0.8, "false": 0.2}}}}
     assert J.parse_response(ms) == {"move_0": {"probs": {"up": 0.1, "down": 0.9}}, "calls": {"p": 0.8}}
+    # the shape Microsoft-Decision-1 actually returned on Nov 3: a noul's P(true) sits under "noul"
+    live = {"model": "microsoft-decision-1", "answers": {
+      "calls": {"noul": 0.32, "type": "noul"},
+      "move_0": {"choice": "flat", "confidence": 0.71, "type": "choice",
+                 "probabilities": {"down": 0.08, "flat": 0.81, "up": 0.11}}}}
+    assert J.parse_response(live) == {"calls": {"p": 0.32},
+                                      "move_0": {"probs": {"down": 0.08, "flat": 0.81, "up": 0.11}}}
 
   def test_rotations_are_averaged_and_their_disagreement_is_the_spread(self):
     answers = {"move_0": {"probs": {"up": 0.6, "down": 0.2, "flat": 0.2}},

@@ -438,6 +438,8 @@ def _parsed(answer: Any) -> Optional[Dict[str, Any]]:
     return None
   probs = _prob_map(answer.get("probabilities"))
   p = _num(answer.get("probability"))
+  if p is None:                           # Microsoft-Decision-1 puts a noul's P(true) under "noul" (Nov 3 live reply)
+    p = _num(answer.get("noul"))
   if p is None and probs and set(probs) <= {"true", "false"}:
     p = probs.get("true", 1.0 - probs.get("false", 0.5))
   if p is not None:
