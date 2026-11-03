@@ -664,3 +664,13 @@ class TestDashboardBlock:
     assert not re.search(r"(?<![a-z])(usd|equity|balance|\$)(?![a-z])", text)
     assert pub._build_judge(memory, _cfg(mode="off")) == {"mode": "off", "backend": "openai", "control": None,
                                                           "status": {}, "build": J._prompt_hash() or None}
+
+  def test_the_block_names_both_models_but_never_a_url_or_key(self, tmp_path):
+    memory = MemoryStore(str(tmp_path / "m.json"))
+    cfg = _cfg(control_endpoint="https://foundry.invalid", control_api_key="ctrl-secret-key",
+               control_model="Decision-1")
+    rep = J.judge_report(memory, cfg, cost_pct=0.18)
+    assert (rep["model"], rep["control"], rep["controlModel"]) == ("gpt-6-luna", "microsoft", "Decision-1")
+    assert rep["minSamples"] == J.MIN_SAMPLES
+    text = json.dumps(rep)
+    assert "invalid" not in text and "ctrl-secret-key" not in text and '"k"' not in text

@@ -903,6 +903,10 @@ def judge_report(memory: Any, cfg: Any, *, cost_pct: float) -> Dict[str, Any]:
                          "status": status(), "build": _prompt_hash() or None}
   if j.mode == "off":
     return out
+  # deployment names only (what the panel prints as "who is judging"); never the url or the key
+  out["model"] = (target(cfg, "primary") or {}).get("model")
+  out["controlModel"] = (target(cfg, "control") or {}).get("model")
+  out["minSamples"] = MIN_SAMPLES
   try:
     probes = memory.signal_probes(limit=0)
     out["calls"] = call_scoreboard(probes, cost_pct=cost_pct)

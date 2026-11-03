@@ -1001,7 +1001,7 @@ neither the flat backoff nor the forced-research count.
 **Seeing it.** At start: `JUDGE: shadow on openai model=gpt-6-luna jobs=call judge, run triage images=on
 control=none. It records and scores only.` Hourly: `JUDGE (shadow): calls n=… verdict=… rho=… (Luna's confidence
 rho=…) bands […] agree=… shrink=off | triage 24h asked=… useful=… wouldSkip=… auc=… armed=…`. A failing backend
-logs one WARNING per outage. Dashboard: the **Second opinion** panel (`judge` in the blob). Supervisor:
+logs one WARNING per outage. Dashboard: the **Second opinion** panel (`judge` in the blob: both model names, each backend's health, the judge's record next to Luna's confidence, the control's record on the same calls, and run triage). Supervisor:
 `get_judge_report`. Every deploy runs `scripts/judge_smoke.py` once, which says whether the endpoint answers.
 
 ## Backtesting
