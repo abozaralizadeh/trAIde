@@ -75,6 +75,8 @@ flowchart TB
 
 Every `POLL_INTERVAL_SEC` the loop rebuilds a full account snapshot, runs profit protection, checks circuit breakers, and considers agent invocation when a trigger fires or the idle threshold is reached. The model runs in a single background worker, so slow inference never pauses polling or deterministic protection. Model calls are additionally throttled by book state (`FLAT_AGENT_COOLDOWN_SEC` / `ACTIVE_AGENT_COOLDOWN_SEC`). While flat, price-move magnitude and market breadth automatically shorten the quiet cooldown toward the active cadence.
 
+**Loop watchdog** (`src/watchdog.py`, `LOOP_WATCHDOG_MIN`, default 15). On Nov 8 2026 the loop stopped dead for 105 hours while gunicorn and the Telegram bot stayed up, so systemd saw a healthy service. Now every pass beats a heartbeat (with the step it reached: snapshot, protection, measurement, dashboard publish, sleep), and a separate thread watches it. After 15 min of silence (normal passes are about 1.2 min apart, the longest in three weeks was 2.7 min) it writes every thread's stack to `traide.log` and journald with `faulthandler` (no locks, in case the hang holds the logging lock), logs the same stacks with thread names, sends one Telegram line, and exits with code 70. Gunicorn's master spawns a fresh worker and the loop starts again; positions keep their exchange-side brackets meanwhile. An exception that kills the loop thread stops the beats too, so it gets the same restart. To find a stall afterwards: `grep -A80 "LOOP WATCHDOG" traide.log`. The dashboard publisher's Azure clients are also bounded now (10 s connect, 30 s read, 2 retries, `dashboard_publisher.AZURE_CLIENT_KW`): the SDK defaults could hold the loop for about 1h40m on one Tables request.
+
 ```mermaid
 sequenceDiagram
     autonumber
@@ -702,6 +704,7 @@ The Trading Agent's description of the daily gate is **rendered from these same 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `POLL_INTERVAL_SEC` | `60` | Seconds between polling cycles |
+| `LOOP_WATCHDOG_MIN` | `15` | Minutes without a poll heartbeat before the loop watchdog dumps every thread's stack to the log, alerts Telegram and restarts the process. Never under 10 poll intervals. `0` turns it off |
 | `PRICE_CHANGE_TRIGGER_PCT` | `0.5` | Price move % that triggers an agent run |
 | `MAX_IDLE_POLLS` | `10` | Force agent run after N idle polls |
 | `FLAT_AGENT_COOLDOWN_SEC` | `600` | Quiet-market HUNT cadence while flat (~10min); triggered move magnitude/breadth automatically reduce it toward the active cadence |
@@ -781,7 +784,7 @@ OTLP export for Azure Monitor is supported via `OTEL_EXPORTER_OTLP_ENDPOINT` and
 | `JUDGE_TRIAGE_MISS_BUDGET` | `0.10` | Live: share of call-making runs a skip may miss, measured on the record |
 | `JUDGE_TRIAGE_EXPLORE_RATE` | `0.25` | Live: share of would-skip runs that still run, so the record stays honest (weighted 1 / rate) |
 | `JUDGE_TRIAGE_MAX_SKIP_MIN` | `60` | Live: never go longer than this without a full run |
-| `JUDGE_TRIAGE_MIN_RUNS` / `JUDGE_TRIAGE_MIN_USEFUL` | `200` / `30` | Live: labelled runs (and how many of them made a call) before triage may skip anything |
+| `JUDGE_TRIAGE_MIN_RUNS` / `JUDGE_TRIAGE_MIN_USEFUL` | `200` / `30` | Live: labelled runs (and how many of them made a call) before triage may skip anything. It also needs its AUC to beat 0.5 at t ≥ 2 (no knob) |
 
 ## Telegram Notifications
 
@@ -994,13 +997,15 @@ so. A call in the judge's low band is sized at the explore floor while that band
 (`shrinkLowBand`: verdict informative, low band n ≥ 20, net ≤ 0, t ≤ −1); it joins the worse-of rule with the
 other size factors, so it never raises size and never refuses a call. Triage skips a run rated below the
 threshold its record supports: the highest p that would have missed at most `JUDGE_TRIAGE_MISS_BUDGET` of the
-call-making runs, armed only after `JUDGE_TRIAGE_MIN_RUNS`. One in four would-skip runs still runs (weighted
+call-making runs, armed only after `JUDGE_TRIAGE_MIN_RUNS` and only while its rating beats chance (AUC above
+0.5 at t ≥ 2, Hanley-McNeil SE on the explore-weighted record; until Nov 16 2026 it armed at AUC 0.45 because a
+miss budget alone always finds some low threshold). One in four would-skip runs still runs (weighted
 4x, so the record isn't biased by the skips), no gap exceeds `JUDGE_TRIAGE_MAX_SKIP_MIN`, and a skipped run moves
 neither the flat backoff nor the forced-research count.
 
 **Seeing it.** At start: `JUDGE: shadow on openai model=gpt-6-luna jobs=call judge, run triage images=on
 control=none. It records and scores only.` Hourly: `JUDGE (shadow): calls n=… verdict=… rho=… (Luna's confidence
-rho=…) bands […] agree=… shrink=off | triage 24h asked=… useful=… wouldSkip=… auc=… armed=…`. A failing backend
+rho=…) bands […] agree=… shrink=off | triage 24h asked=… useful=… wouldSkip=… auc=… t=… armed=…`. A failing backend
 logs one WARNING per outage. Dashboard: the **Second opinion** panel (`judge` in the blob: both model names, each backend's health, the judge's record next to Luna's confidence, the control's record on the same calls, and run triage). Supervisor:
 `get_judge_report`. Every deploy runs `scripts/judge_smoke.py` once, which says whether the endpoint answers.
 

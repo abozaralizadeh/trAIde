@@ -18,6 +18,19 @@ POLL_TIMEOUT = 30
 MAX_MESSAGE_LENGTH = 4096
 
 
+def _not_ok_pause_sec(data: object) -> float:
+  """How long to wait after a not-ok getUpdates reply: Telegram's own ``retry_after`` when it sends one (429),
+  else 5 s like a failed request; never under 1 s, never over a minute."""
+  retry = None
+  if isinstance(data, dict):
+    retry = (data.get("parameters") or {}).get("retry_after") if isinstance(data.get("parameters"), dict) else None
+  try:
+    pause = float(retry) if retry is not None else 5.0
+  except (TypeError, ValueError):
+    pause = 5.0
+  return max(1.0, min(60.0, pause))
+
+
 class TelegramBotPoller:
   """Long-poll Telegram getUpdates and dispatch messages to a handler."""
 
@@ -51,6 +64,9 @@ class TelegramBotPoller:
       data = resp.json()
       if not data.get("ok"):
         logger.warning("Telegram getUpdates not ok: %s", data)
+        # A 429 / 502 answers at once, so returning without a pause spun this loop every ~80 ms through
+        # Telegram's nightly 01:10 UTC blip (hundreds of WARNINGs a night, and more 429s for asking again).
+        time.sleep(_not_ok_pause_sec(data))
         return []
       return data.get("result", [])
     except Exception as exc:

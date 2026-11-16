@@ -785,24 +785,43 @@ def _useful(row: Dict[str, Any]) -> Optional[bool]:
   return int(oc.get("probes") or 0) > 0 or int(oc.get("orders") or 0) > 0
 
 
-def _auc(pairs: List[Tuple[float, bool]]) -> Optional[float]:
-  """P(a useful run is rated above a useless one), ties count half. None without both kinds."""
-  pos = [p for p, u in pairs if u]
-  neg = [p for p, u in pairs if not u]
-  if not pos or not neg:
+def _auc_stats(rows: List[Tuple[Any, ...]]) -> Optional[Tuple[float, float]]:
+  """``(auc, t)`` for ``(p, useful[, weight])`` rows, or None without both kinds. AUC = P(a useful run is rated
+  above a useless one), ties count half, each pair weighted by both rows' weights (explore rows stand for the
+  skips they represent, so live skipping does not bend the AUC it is armed on). ``t`` = (AUC - 0.5) / SE, SE by
+  Hanley-McNeil (1982) on each side's Kish effective n (equal to the plain count when every weight is 1)."""
+  rows = [(float(r[0]), bool(r[1]), float(r[2]) if len(r) > 2 and r[2] is not None else 1.0) for r in rows]
+  rows = [r for r in rows if r[2] > 0]
+  pos_w = [w for _, u, w in rows if u]
+  neg_w = [w for _, u, w in rows if not u]
+  if not pos_w or not neg_w:
     return None
-  ordered = sorted(pairs, key=lambda x: x[0])
-  ranks: Dict[int, float] = {}
-  i = 0
+  wp, wn = sum(pos_w), sum(neg_w)
+  # one pass up the sorted scores: a useful row beats the useless weight strictly below it, ties count half
+  below, wins, i = 0.0, 0.0, 0
+  ordered = sorted(rows, key=lambda r: r[0])
   while i < len(ordered):
     j = i
-    while j + 1 < len(ordered) and ordered[j + 1][0] == ordered[i][0]:
+    while j < len(ordered) and ordered[j][0] == ordered[i][0]:
       j += 1
-    for k in range(i, j + 1):
-      ranks[k] = (i + j) / 2 + 1
-    i = j + 1
-  rank_sum = sum(ranks[k] for k, (_, u) in enumerate(ordered) if u)
-  return round((rank_sum - len(pos) * (len(pos) + 1) / 2) / (len(pos) * len(neg)), 3)
+    tie_neg = sum(w for _, u, w in ordered[i:j] if not u)
+    wins += sum(w for _, u, w in ordered[i:j] if u) * (below + tie_neg / 2)
+    below += tie_neg
+    i = j
+  a = wins / (wp * wn)
+  n1 = wp * wp / sum(w * w for w in pos_w)
+  n2 = wn * wn / sum(w * w for w in neg_w)
+  q1, q2 = a / (2 - a), 2 * a * a / (1 + a)
+  var = (a * (1 - a) + (n1 - 1) * (q1 - a * a) + (n2 - 1) * (q2 - a * a)) / (n1 * n2)
+  se = math.sqrt(var) if var > 0 else 0.0
+  t = (a - 0.5) / se if se > 0 else (99.0 if a > 0.5 else -99.0 if a < 0.5 else 0.0)
+  return round(a, 3), round(max(-99.0, min(99.0, t)), 2)   # capped so the dashboard JSON never holds inf
+
+
+def _auc(rows: List[Tuple[Any, ...]]) -> Optional[float]:
+  """The AUC of :func:`_auc_stats` alone."""
+  st = _auc_stats(rows)
+  return st[0] if st else None
 
 
 def triage_policy(rows: List[Dict[str, Any]], cfg: Any) -> Dict[str, Any]:
@@ -813,10 +832,18 @@ def triage_policy(rows: List[Dict[str, Any]], cfg: Any) -> Dict[str, Any]:
   labelled = [(float(r["p"]), bool(_useful(r)), float(_num(r.get("w")) or 1.0)) for r in rows or []
               if isinstance(r, dict) and _num(r.get("p")) is not None and _useful(r) is not None]
   n, useful = len(labelled), sum(1 for _, u, _ in labelled if u)
+  st = _auc_stats(labelled)
   out: Dict[str, Any] = {"armed": False, "threshold": None, "n": n, "useful": useful,
-                         "auc": _auc([(p, u) for p, u, _ in labelled])}
+                         "auc": st[0] if st else None, "aucT": st[1] if st else None}
   if n < int(j.triage_min_runs) or useful < int(j.triage_min_useful):
     out["reason"] = f"needs {int(j.triage_min_runs)} labelled runs with {int(j.triage_min_useful)} that made a call"
+    return out
+  # A miss budget alone arms on noise: any score lets SOME low threshold skip a few runs inside the budget, so
+  # until Nov 16 triage armed at AUC 0.454 (worse than a coin, n 568). The rating must first beat chance by the
+  # same t >= 2 bar the call scoreboard uses for 'informative'.
+  if not st or st[1] < INFORMATIVE_T:
+    out["reason"] = (f"rating does not beat chance yet (AUC {st[0]:.2f}, t {st[1]:+.1f} < {INFORMATIVE_T:g})"
+                     if st else "no AUC yet (needs both useful and useless runs)")
     return out
   total_w = sum(w for _, _, w in labelled)
   useful_w = sum(w for _, u, w in labelled if u)
@@ -941,7 +968,7 @@ def describe_report(report: Dict[str, Any]) -> Optional[str]:
           f"bands [{band('low')}, {band('mid')}, {band('high')}] agree={calls.get('agreeShare')} "
           f"shrink={'on' if calls.get('shrinkLowBand') else 'off'} | triage 24h asked={day.get('asked', 0)} "
           f"useful={day.get('usefulShare')} wouldSkip={day.get('wouldSkip', 0)} skipped={day.get('skipped', 0)} "
-          f"auc={pol.get('auc')} armed={pol.get('armed')} threshold={pol.get('threshold')}")
+          f"auc={pol.get('auc')} t={pol.get('aucT')} armed={pol.get('armed')} threshold={pol.get('threshold')}")
 
 
 def startup_line(cfg: Any) -> str:

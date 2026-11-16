@@ -378,3 +378,27 @@ class TestQueueFull:
     # Next send should drop silently
     notifier.send("overflow")
     assert notifier._queue.qsize() == 100
+
+
+def test_a_not_ok_reply_pauses_before_the_next_poll(monkeypatch):
+  # Nov 2026: a 429 "retry after 5" came back at once and the poller asked again every ~80 ms.
+  from src import telegram_bot as tb
+  poller = tb.TelegramBotPoller("123:abc", "1", lambda t: t)
+  slept = []
+
+  class _Resp:
+    def __init__(self, data):
+      self._data = data
+
+    def json(self):
+      return self._data
+
+  replies = iter([
+    {"ok": False, "error_code": 429, "description": "Too Many Requests: retry after 5", "parameters": {"retry_after": 5}},
+    {"ok": False, "error_code": 502, "description": "Bad Gateway"},
+    {"ok": False, "error_code": 429, "parameters": {"retry_after": 3600}},
+  ])
+  monkeypatch.setattr(tb.requests, "get", lambda *a, **k: _Resp(next(replies)))
+  monkeypatch.setattr(tb.time, "sleep", lambda s: slept.append(s))
+  assert poller._get_updates() == [] and poller._get_updates() == [] and poller._get_updates() == []
+  assert slept == [5.0, 5.0, 60.0]   # Telegram's own retry_after, else 5 s, capped at a minute

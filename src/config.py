@@ -170,6 +170,10 @@ class TradingConfig:
   # gets a fresh model look, even in the noisiest symbol — biased toward safety over token savings.
   price_noise_multiplier: float = 4.0
   price_trigger_max_multiplier: float = 2.0
+  # Loop watchdog (src/watchdog.py): a poll loop with no heartbeat for this many minutes gets its thread
+  # stacks dumped to the log, a Telegram alert, and a process restart. Never under 10 poll intervals.
+  # 0 turns it off. Nov 8-13 2026 the loop froze 105 h while the service looked healthy.
+  loop_watchdog_min: float = 15.0
 
 
 JEV_MODES = ("off", "shadow", "live", "archived")
@@ -624,6 +628,7 @@ def load_config() -> AppConfig:
       flat_backoff_max_multiplier=float(os.getenv("FLAT_BACKOFF_MAX_MULTIPLIER", "1.0")),
       price_noise_multiplier=float(os.getenv("PRICE_NOISE_MULTIPLIER", "4.0")),
       price_trigger_max_multiplier=float(os.getenv("PRICE_TRIGGER_MAX_MULTIPLIER", "2.0")),
+      loop_watchdog_min=float(os.getenv("LOOP_WATCHDOG_MIN", "15")),
     ),
     circuit_breaker=CircuitBreakerConfig(
       max_daily_drawdown_pct=float(os.getenv("CB_MAX_DAILY_DRAWDOWN_PCT", "3.0")),

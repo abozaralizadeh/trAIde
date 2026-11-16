@@ -402,9 +402,30 @@ class TestTriagePolicy:
     rows = _triage_rows()
     pol = J.triage_policy(rows, _cfg(triage_miss_budget=0.10))
     assert pol["armed"] is True and pol["missShare"] <= 0.10 and pol["skipShare"] > 0.5
-    assert pol["auc"] > 0.8
+    assert pol["auc"] > 0.8 and pol["aucT"] >= 2
     missed = sum(1 for r in rows if r["outcome"]["probes"] and r["p"] < pol["threshold"])
     assert missed / sum(1 for r in rows if r["outcome"]["probes"]) <= 0.10
+
+  def test_a_rating_no_better_than_a_coin_never_arms(self):
+    # Nov 16 live record: n 568, AUC 0.454, and the miss budget alone still found a threshold (armed at 0.255).
+    rng = random.Random(5)
+    rows = [{"ts": i, "p": round(rng.random(), 4), "w": 1.0, "outcome": {"probes": int(rng.random() < 0.18)}}
+            for i in range(600)]
+    pol = J.triage_policy(rows, _cfg(triage_miss_budget=0.10))
+    assert pol["armed"] is False and "does not beat chance" in pol["reason"]
+    assert abs(pol["auc"] - 0.5) < 0.1 and pol["aucT"] < 2
+
+  def test_auc_matches_the_rank_sum_and_weights_count_like_repeated_rows(self):
+    rows = [(0.1, False), (0.2, True), (0.3, False), (0.4, True), (0.4, False)]
+    auc, t = J._auc_stats(rows)
+    # pairs useful>useless: 0.2>0.1, 0.4>0.1, 0.4>0.3, 0.4=0.4 half -> 3.5 of 6
+    assert auc == pytest.approx(round(3.5 / 6, 3)) and J._auc(rows) == auc
+    # a weight of 2 on a row moves the AUC exactly as two copies of it do
+    weighted = J._auc_stats([(0.1, False, 2.0), (0.2, True), (0.3, False), (0.4, True), (0.4, False)])[0]
+    copied = J._auc_stats([(0.1, False), (0.1, False), (0.2, True), (0.3, False), (0.4, True), (0.4, False)])[0]
+    assert weighted == copied
+    assert J._auc_stats([(0.1, False), (0.9, True)]) == (1.0, 99.0)   # capped: the dashboard JSON never holds inf
+    assert J._auc_stats([(0.5, True)]) is None
 
   def test_explore_rows_count_for_the_skips_they_stand_for(self):
     rows = _triage_rows()

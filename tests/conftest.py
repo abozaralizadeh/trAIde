@@ -42,3 +42,8 @@ os.environ["JUDGE_MODE"] = "off"
 for _judge_var in ("JUDGE_ENDPOINT", "JUDGE_API_KEY", "JUDGE_MODEL", "JUDGE_CONTROL_ENDPOINT",
                    "JUDGE_CONTROL_API_KEY", "JUDGE_CONTROL_MODEL"):
   os.environ[_judge_var] = ""
+
+# The loop watchdog (src/watchdog.py) ends the process with os._exit when a poll loop stops beating. Pin it off
+# for the session, so no test that ever drives trading_loop can kill the test run. Its own tests build one
+# explicitly, with a fake exit.
+os.environ["LOOP_WATCHDOG_MIN"] = "0"

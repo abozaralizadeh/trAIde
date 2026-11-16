@@ -1837,7 +1837,14 @@ async def trading_loop(
     logger.info(_judge_startup_line(cfg))
   except Exception as exc:
     logger.warning("JUDGE: status unavailable (%s)", exc)
+  # Loop watchdog (survival, src/watchdog.py): every pass beats a heartbeat; silence past the bar dumps every
+  # thread's stack, alerts Telegram and restarts the process. Stopped only on a clean shutdown below, so an
+  # exception that kills this loop also stops the beats and gets the service restarted.
+  from .watchdog import start_loop_watchdog
+  _watchdog = start_loop_watchdog(cfg, notifier)
+  _beat = _watchdog.beat if _watchdog is not None else (lambda where="": None)
   while not stop_event.is_set():
+    _beat("snapshot")
     try:
       snapshot = build_snapshot(cfg, kucoin, kucoin_futures, memory)
     except Exception as exc:
@@ -2305,6 +2312,7 @@ async def trading_loop(
 
     # Code-driven profit protection: ratchet stops to breakeven and cap give-back on
     # live futures positions every poll, independent of whether the agent runs. Never raises.
+    _beat("protection")
     try:
       with safety.order_lock:
         protection_actions = protection.run(snapshot)
@@ -2325,6 +2333,7 @@ async def trading_loop(
     # Every exchange call from here to the market-state refresh shares ONE per-poll budget (a quarter of
     # the poll interval), so a hanging public endpoint can never stretch the loop past the next
     # protection pass; deferred work waits for a later poll and the tolerance rules stay honest.
+    _beat("measurement")
     _measure_budget = _MeasurementBudget(_MEASURE_BUDGET_FRACTION * float(cfg.trading.poll_interval_sec or 60))
     _settle_probes_on_futures(memory, _measure_client, snapshot, live_prices,
                               budget=_measure_budget, backoff=_measure_backoff)
@@ -2707,13 +2716,17 @@ async def trading_loop(
     # Publish a sanitized public-safe snapshot for the read-only spectator dashboard.
     # Self-throttled and never raises, so it is safe to call every poll. Open positions are
     # read from `snapshot` (live exchange truth), not MemoryStore (which lingers after TP/SL).
+    _beat("dashboard publish")
     dashboard.publish(memory, snapshot, last_prices, cfg)
 
+    _beat("sleep")
     try:
       await asyncio.wait_for(stop_event.wait(), timeout=cfg.trading.poll_interval_sec)
     except asyncio.TimeoutError:
       pass
 
+  if _watchdog is not None:
+    _watchdog.stop()
   safety.begin_shutdown()
   if agent_task is not None and not agent_task.done():
     safety.revoke_run(agent_task_token, "Process is shutting down")

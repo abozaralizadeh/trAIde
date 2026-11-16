@@ -84,6 +84,16 @@ class TelegramNotifier:
     except queue.Full:
       logger.warning("Telegram queue full; dropping message.")
 
+  def send_now(self, text: str) -> None:
+    """Send synchronously, skipping the queue: for the one message that must leave before the process exits
+    (the loop watchdog). Bounded by SEND_TIMEOUT_SEC per chunk; never raises."""
+    if not self.enabled:
+      return
+    try:
+      self._send_raw(text)
+    except Exception as exc:
+      logger.warning("Telegram send failed: %s", redact(exc, (self.token,)))
+
   # ---- Typed notification methods ----
 
   def notify_startup(self, cfg: AppConfig) -> None:

@@ -143,6 +143,14 @@ def _month_key(day: int) -> str:
   return f"{t.tm_year:04d}-{t.tm_mon:02d}"
 
 
+# Every publish runs on the poll-loop thread, the same thread as ProtectionManager, so its Azure I/O must be
+# bounded like any other measurement I/O there. The SDK defaults are not: Tables waits 300 s to connect and
+# 300 s per read and retries 10 times (about 1h40m for ONE request), Blob 20 s / 60 s x 4. The loop froze
+# for 105 h on Nov 8-13 2026 right before a publish. A missed publish costs nothing (the next one, 5 min
+# later, catches up), so fail fast: at most 3 tries of 10 s connect + 30 s read.
+AZURE_CLIENT_KW = {"connection_timeout": 10, "read_timeout": 30, "retry_total": 2}
+
+
 class DashboardPublisher:
   """Reads MemoryStore, sanitizes, and accumulates a public-safe projection to Azure."""
 
@@ -185,14 +193,14 @@ class DashboardPublisher:
     if self._table_client is not None and self._container_client is not None:
       return True
     try:
-      tsc = TableServiceClient.from_connection_string(conn_str=self.cfg.connection_string)
+      tsc = TableServiceClient.from_connection_string(conn_str=self.cfg.connection_string, **AZURE_CLIENT_KW)
       try:
         tsc.create_table(table_name=self.cfg.table_name)
       except Exception:
         pass  # already exists
       self._table_client = tsc.get_table_client(self.cfg.table_name)
 
-      bsc = BlobServiceClient.from_connection_string(self.cfg.connection_string)
+      bsc = BlobServiceClient.from_connection_string(self.cfg.connection_string, **AZURE_CLIENT_KW)
       cc = bsc.get_container_client(self.cfg.container_name)
       try:
         cc.create_container()  # private by default — read server-side only
