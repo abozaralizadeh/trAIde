@@ -1155,6 +1155,22 @@ Details that matter if you change it:
 DEPS_ONLY=1 bash setup_service.sh
 ```
 
+### Health report (read-only check-up)
+
+`scripts/health_report.py` prints a few KB about the running bot: log health (loop starts, watchdog fires, gaps over 15 min, runs per day, top errors and warnings), trades in the window (R and % of account by family and side, calls per day and their mix), the family stakes per side, hand closes and trail vs the bare bracket, and the judge and triage scoreboards. It copies the memory file first and never writes anything, and it prints % and R only, never money.
+
+```bash
+TRAIDE_WSGI_AUTOSTART=0 .venv/bin/python scripts/health_report.py --days 7
+TRAIDE_WSGI_AUTOSTART=0 .venv/bin/python scripts/health_report.py --days 14 --section trades --section edge
+```
+
+When SSH to the VM is blocked (its network rule only lets listed home IPs in), the same report runs through Azure run-command, which returns only the last 4 KB of output (so ask for two or three sections per call). Run-command runs as root: deploy with `SERVICE_USER=azureuser bash setup_service.sh` there, or the unit is rewritten to run as root.
+
+```bash
+az vm run-command invoke -g pocvm-rg -n pocvm --command-id RunShellScript \
+  --scripts 'cd /home/azureuser/projects/trAIde && sudo -u azureuser env TRAIDE_WSGI_AUTOSTART=0 .venv/bin/python -W ignore scripts/health_report.py --days 7 --section log --section trades'
+```
+
 ### One-off: re-settle stored probes on futures
 
 Probes recorded before the Sep 25 2026 settlement fix were settled on the spot ticker against a futures base (see *Settle on the market that fills* above). **`sudo bash setup_service.sh` does this for you** (since Sep 26 2026, after the manual step was skipped on two deploys): it counts the rows the script would migrate — by the script's own selection rules — and, only when there are some, stops the service, runs the script with `--apply --bot-stopped` as the service user (the script writes its own timestamped backup and refuses to write if the file changes under it), then starts the service as usual. A finished migration counts 0, so later deploys skip the step; a failure never blocks the deploy (the bot starts and the next run retries). The first run takes a few minutes, during which open positions keep their exchange TP/SL brackets but the code trail pauses. `SKIP_RESETTLE=1 sudo bash setup_service.sh` skips it. To run it by hand instead — **with the bot stopped** (it rewrites the memory file every poll):

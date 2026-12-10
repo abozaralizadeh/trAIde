@@ -441,3 +441,25 @@ def test_main_stamps_the_entry_and_exit_market_state_on_the_exit_probe():
   call = src[src.index("memory.record_exit_probe("):src.index("except Exception as exc:\n          logger.warning(\"EXIT PROBE")]
   assert 'market_state=_ctx.get("marketState")' in call
   assert "market_state_at_exit=_market_state.current()" in call
+
+
+def test_standing_verdict_warnings_log_at_most_once_an_hour(caplog):
+  # Nov 25 - Dec 10 2026: EXIT DISCIPLINE and SIGNAL EDGE logged on every run, 3,350 near-identical lines.
+  import logging
+  from src import agent as A
+  A._standing_warn_last.clear()
+  with caplog.at_level(logging.WARNING, logger="src.agent"):
+    assert A._standing_warning("exit_discipline", "EXIT DISCIPLINE: %d", 10, now=1000.0) is True
+    assert A._standing_warning("exit_discipline", "EXIT DISCIPLINE: %d", 10, now=1000.0 + 3599) is False
+    assert A._standing_warning("signal_edge", "SIGNAL EDGE: %d", 5, now=1001.0) is True   # its own clock
+    assert A._standing_warning("exit_discipline", "EXIT DISCIPLINE: %d", 11, now=1000.0 + 3600) is True
+  assert [r.getMessage() for r in caplog.records] == ["EXIT DISCIPLINE: 10", "SIGNAL EDGE: 5", "EXIT DISCIPLINE: 11"]
+  A._standing_warn_last.clear()
+
+
+def test_both_standing_verdicts_go_through_the_hourly_helper():
+  import inspect
+  from src import agent as A
+  src = inspect.getsource(A)
+  assert 'logger.warning(\n              "EXIT DISCIPLINE' not in src and 'logger.warning(\n              "SIGNAL EDGE' not in src
+  assert '_standing_warning(\n              "exit_discipline"' in src and '_standing_warning(\n              "signal_edge"' in src

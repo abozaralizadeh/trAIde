@@ -10,7 +10,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 
 import httpx
 import requests
@@ -18,6 +18,22 @@ from datetime import datetime, timezone
 import contextlib
 
 logger = logging.getLogger(__name__)
+
+# Standing-verdict warnings (EXIT DISCIPLINE, SIGNAL EDGE) used to log on EVERY run: Nov 25 - Dec 10 2026 that was
+# 3,350 near-identical lines, about 4% of the size-capped log the operator copies. The verdict is still in agent
+# state every run; the log line says it at most once an hour per kind.
+_STANDING_WARN_SEC = 3600.0
+_standing_warn_last: Dict[str, float] = {}
+
+
+def _standing_warning(kind: str, msg: str, *args: Any, now: Optional[float] = None) -> bool:
+  """Log a standing-verdict WARNING at most once per ``_STANDING_WARN_SEC`` for ``kind``. True when it logged."""
+  t = time.time() if now is None else float(now)
+  if t - _standing_warn_last.get(kind, float("-inf")) < _STANDING_WARN_SEC:
+    return False
+  _standing_warn_last[kind] = t
+  logger.warning(msg, *args)
+  return True
 
 from agents import (
   Agent,
@@ -1388,7 +1404,8 @@ def run_trading_agent(
           state["exit_discipline"] = exit_discipline_stats(memory.exit_probes(limit=200))
           _xd = state["exit_discipline"]
           if _xd.get("verdict") == "closes destroy value":
-            logger.warning(
+            _standing_warning(
+              "exit_discipline",
               "EXIT DISCIPLINE: %d discretionary closes returned %+.2fR where leaving them to the system "
               "would have returned %+.2fR (%+.3fR/trade, stack-scored closes only) — closing early is "
               "costing more than it saves",
@@ -1396,7 +1413,8 @@ def run_trading_agent(
             )
           _se = state["signal_edge"]
           if _se.get("verdict") == "no edge":
-            logger.warning(
+            _standing_warning(
+              "signal_edge",
               "SIGNAL EDGE: no measurable directional edge over %d probes (best %s: %+.3f%% vs %.3f%% cost) "
               "— exits and sizing cannot fix a signal that does not predict",
               _se.get("n", 0), _se.get("best_horizon"),
