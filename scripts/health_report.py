@@ -40,8 +40,22 @@ def _norm(line: str, width: int = 72) -> str:
   return re.sub(r"\d+(\.\d+)?", "#", body).strip()[:width]
 
 
+def _first_ts(path: str) -> str:
+  """The first timestamp in a log file ('' when it has none). Files are ordered by this, never by mtime: scp and
+  cp give every copy the same mtime, which put traide.log before traide.log.3 and hid any gap at a rotation."""
+  try:
+    with open(path, errors="replace") as fh:
+      for line in fh:
+        m = TS.match(line)
+        if m:
+          return m.group(1)
+  except OSError:
+    pass
+  return ""
+
+
 def section_log(logs, since: dt.datetime, out) -> None:
-  files = sorted(glob.glob(logs), key=os.path.getmtime)
+  files = sorted(glob.glob(logs), key=_first_ts)
   first = last = prev = None
   gaps, starts, fires = [], [], []
   runs, errs, warns = Counter(), Counter(), Counter()

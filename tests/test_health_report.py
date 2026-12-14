@@ -38,3 +38,25 @@ def test_the_report_runs_on_an_empty_store_never_touches_it_and_stays_small(tmp_
   assert len(text.encode()) < 4096    # Azure run-command returns only the last 4 KB
   assert mem.read_bytes() == before   # it reads a copy; the live file is never written
   assert "$" not in text              # % of account and R only, never money
+
+
+def test_rotated_logs_are_read_oldest_first_even_with_equal_mtimes(tmp_path):
+  # Dec 14 2026: after scp every file had the same mtime, so the base log was read before .3 and the range
+  # printed backwards (12-09 .. 11-30). A gap across a rotation was invisible.
+  old = tmp_path / "traide.log.1"
+  new = tmp_path / "traide.log"
+  old.write_text("2026-12-01 10:00:00,000 INFO src.main: Starting trading loop...\n"
+                 "2026-12-01 10:05:00,000 INFO src.main: Agent idle/throttled. Idle polls: 1/30\n")
+  new.write_text("2026-12-01 11:00:00,000 INFO src.main: Agent idle/throttled. Idle polls: 2/30\n")
+  os.utime(old, (1_000_000, 1_000_000))
+  os.utime(new, (1_000_000, 1_000_000))
+  sys.path.insert(0, ROOT)
+  import importlib.util
+  spec = importlib.util.spec_from_file_location("health_report", os.path.join(ROOT, "scripts", "health_report.py"))
+  hr = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(hr)
+  import datetime as dt
+  lines = []
+  hr.section_log(str(tmp_path / "traide.log*"), dt.datetime(2026, 1, 1), lines.append)
+  assert lines[0].startswith("LOG 12-01 10:00 .. 12-01 11:00")
+  assert "gaps>15m: 12-01 10:05+0.9h" in lines[2]   # the gap across the rotation is seen
