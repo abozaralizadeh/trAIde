@@ -16,7 +16,9 @@ THIS MODULE NEVER TRADES. It opens and closes VIRTUAL pairs at live quotes:
 * funding credited only from the exchange's SETTLED history (``/contract/funding-rates``), per settlement, on
   each contract's own clock (1h/4h/8h), on the perp leg's value at the time;
 * a pair "fills" only if this account could really put it on: at least one contract lot inside
-  ``notional_usdt`` and enough size at the top of both books;
+  ``notional_usdt`` and enough size in both books. When the top level is too thin, the depth-20 books are
+  read (a few candidates per scan) and the pair fills at the average price of walking them, and the bar is
+  checked again at that cost. A close walks the books the same way; marks between use the top of book;
 * every scan marks open pairs to their exit quotes and keeps the highest perp price seen against the short
   (the hedge leg's liquidation risk), sampled per scan, so a wick between scans is missed.
 
@@ -66,6 +68,7 @@ _RETRY_MAX_SEC = 3600        # ...up to this
 _PUBLISH_LAG_SEC = 60        # wait this long after a settlement before asking the history for it
 _GIVE_UP_SEC = 6 * 3600      # a settlement the history never lists is written off after this
 _UNPRICED_SCANS = 4          # an open pair with no usable quotes this many scans in a row closes at its last marks
+_BOOK_WALKS_PER_SCAN = 4     # candidates per scan whose order books are read when the top level is too thin
 _LOG_SEC = 3600              # the hourly status line
 _MATCH_SEC = 60              # a settlement in the history matches an expected one within this many seconds
 
@@ -205,16 +208,43 @@ def round_trip_cost(q: Dict[str, Any]) -> float:
   return 2.0 * (q["spotFee"] + q["perpFee"]) + spread
 
 
+def walk_book(levels: Any, qty: float) -> Optional[float]:
+  """Average price of filling ``qty`` against book levels ``[[price, size], ...]`` (best first), or None
+  when the levels run out first. Sizes in the book's own unit (base for spot, contracts for the perp). Pure."""
+  try:
+    need = float(qty)
+  except (TypeError, ValueError):
+    return None
+  if not (need > 0):
+    return None
+  left, paid = need, 0.0
+  for level in levels or []:
+    try:
+      price, size = _f(level[0]), _f(level[1])
+    except (TypeError, IndexError):
+      continue
+    if price is None or size is None or price <= 0 or size <= 0:
+      continue
+    take = min(left, size)
+    paid += take * price
+    left -= take
+    if left <= need * 1e-12:
+      return paid / need
+  return None
+
+
 # ── one pair ────────────────────────────────────────────────────────────────
 
-def entry_check(q: Dict[str, Any], now: float, *, payments_to_cover: float, notional: float
-                ) -> Tuple[Optional[Dict[str, Any]], str]:
+def entry_check(q: Dict[str, Any], now: float, *, payments_to_cover: float, notional: float,
+                book: Optional[Dict[str, Any]] = None) -> Tuple[Optional[Dict[str, Any]], str]:
   """The entry rule for one contract: (new pair, "open") or (None, why not). Pure.
 
   Why-nots: ``no_rate``, ``below`` (the settled rate does not cover the round trip in
   ``payments_to_cover`` settlements), ``forming_negative`` (the next payment would go against the short),
   ``lot`` (one contract lot is more than this account's notional), ``depth`` (the top of a book is too thin
-  for the pair).
+  and no ``book`` was given, or the books run out), ``depth_cost`` (filling it means walking the books, and
+  at those prices the rate no longer covers the round trip). ``book`` is ``{spotAsks, spotBids, perpBids,
+  perpAsks}`` (depth-20 levels).
   """
   rate_last, rate_now = q.get("rateLast"), q.get("rateNow")
   if rate_last is None or rate_now is None:
@@ -231,17 +261,29 @@ def entry_check(q: Dict[str, Any], now: float, *, payments_to_cover: float, noti
     return None, "lot"
   base_qty = lots * unit
   contracts = lots * q["lotSize"]
-  ask_size, bid_size = q.get("spotAskSize"), q.get("perpBidSize")
-  if ask_size is None or bid_size is None or ask_size < base_qty or bid_size < contracts:
-    return None, "depth"
   spot_mid = (q["spotBid"] + q["spotAsk"]) / 2.0
   perp_mid = (q["perpBid"] + q["perpAsk"]) / 2.0
+  entry_spot, entry_perp, from_book = q["spotAsk"], q["perpBid"], False
+  ask_size, bid_size = q.get("spotAskSize"), q.get("perpBidSize")
+  if ask_size is None or bid_size is None or ask_size < base_qty or bid_size < contracts:
+    if not book:
+      return None, "depth"
+    vs, vp = walk_book(book.get("spotAsks"), base_qty), walk_book(book.get("perpBids"), contracts)
+    if vs is None or vp is None:
+      return None, "depth"
+    # Walking the books costs that much again on the way out (the exit walks them too), so the bar is
+    # re-checked on that round trip, not on the top-of-book one.
+    cost = 2.0 * (q["spotFee"] + q["perpFee"]) + 2.0 * (vs - spot_mid) / spot_mid + 2.0 * (perp_mid - vp) / perp_mid
+    threshold = cost / max(1e-9, float(payments_to_cover))
+    if rate_last < threshold:
+      return None, "depth_cost"
+    entry_spot, entry_perp, from_book = vs, vp, True
   row = {
     "symbol": q["symbol"], "spot": q["spot"], "openTs": float(now),
-    "entrySpot": q["spotAsk"], "entryPerp": q["perpBid"],
+    "entrySpot": entry_spot, "entryPerp": entry_perp, "fromBook": from_book,
     "entrySpotMid": spot_mid, "entryPerpMid": perp_mid,
     # sizes stay local (never published): they only prove the pair would have filled
-    "lots": lots, "baseQty": base_qty,
+    "lots": lots, "baseQty": base_qty, "contracts": contracts,
     "spotFee": q["spotFee"], "perpFee": q["perpFee"], "mmr": q.get("mmr") or 0.0,
     "entryRate": rate_last, "entryRateNow": rate_now,
     "estCostPct": round(cost * 100.0, 4), "thresholdRate": threshold,
@@ -309,14 +351,22 @@ def pair_parts(row: Dict[str, Any]) -> Dict[str, float]:
   }
 
 
-def close_pair(row: Dict[str, Any], now: float, reason: str, q: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-  """Close a pair at ``q``'s exit quotes (spot bid, perp ask), or at its last marks when ``q`` is None.
-  Returns the closed row with its parts. Pure (mutates and returns row)."""
+def close_pair(row: Dict[str, Any], now: float, reason: str, q: Optional[Dict[str, Any]] = None,
+               book: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+  """Close a pair at ``q``'s exit quotes (spot bid, perp ask), or at its last marks when ``q`` is None. With
+  ``book`` the exit walks it for the pair's own size (selling spot into the bids, buying the perp back from
+  the asks), the same way a thin entry did. Returns the closed row with its parts. Pure (mutates and returns
+  row)."""
   if q is not None:
     _set_marks(row, q, now)
   row["closeTs"] = float(now)
   row["exitSpot"], row["exitPerp"] = row["markSpotBid"], row["markPerpAsk"]
   row["exitSpotMid"], row["exitPerpMid"] = row["markSpotMid"], row["markPerpMid"]
+  if book:
+    vs = walk_book(book.get("spotBids"), row.get("baseQty"))
+    vp = walk_book(book.get("perpAsks"), row.get("contracts"))
+    if vs is not None and vp is not None:
+      row["exitSpot"], row["exitPerp"], row["exitFromBook"] = vs, vp, True
   row["reason"] = reason
   # A settlement still expected at or before the close waits for the history; later ones are not ours.
   row["due"] = [d for d in row.get("due") or [] if float(d) <= now]
@@ -366,11 +416,14 @@ def new_state(now: float) -> Dict[str, Any]:
 
 
 def apply_scan(state: Dict[str, Any], quotes: Dict[str, Dict[str, Any]], now: float, *,
-               payments_to_cover: float, notional: float, max_open: int, decide_window_sec: float
-               ) -> Dict[str, Any]:
+               payments_to_cover: float, notional: float, max_open: int, decide_window_sec: float,
+               book_for: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None) -> Dict[str, Any]:
   """Mark every open pair, close the ones whose next payment would go against the short (at the last scan
   before that settlement) or that lost their quotes, then open new pairs, cheapest to cover first (fewest
-  settlements to pay their own round trip), up to ``max_open``. Returns ``{"opened": [rows], "closed": [rows]}``. Pure (mutates state)."""
+  settlements to pay their own round trip), up to ``max_open``. ``book_for(fsym)`` reads a pair's depth-20
+  books (None = unavailable): asked for each close and for at most ``_BOOK_WALKS_PER_SCAN`` candidates whose
+  top level is too thin. Returns ``{"opened": [rows], "closed": [rows]}``. Pure apart from ``book_for``
+  (mutates state)."""
   open_rows: Dict[str, Dict[str, Any]] = state.setdefault("open", {})
   closed_now: List[Dict[str, Any]] = []
   for fsym, row in list(open_rows.items()):
@@ -384,9 +437,11 @@ def apply_scan(state: Dict[str, Any], quotes: Dict[str, Dict[str, Any]], now: fl
     rate_now = q.get("rateNow")
     settles_in = float(q["nextSettleTs"]) - now
     if rate_now is not None and rate_now < 0 and settles_in <= decide_window_sec:
-      closed_now.append(close_pair(open_rows.pop(fsym), now, "funding_turned"))
+      book = book_for(fsym) if book_for is not None else None
+      closed_now.append(close_pair(open_rows.pop(fsym), now, "funding_turned", book=book))
 
-  skipped = {"lot": 0, "depth": 0, "cap": 0, "forming_negative": 0}
+  skipped = {"lot": 0, "depth": 0, "depth_cost": 0, "cap": 0, "forming_negative": 0}
+  walks = 0
   opened: List[Dict[str, Any]] = []
   qualifying = 0
   just_closed = {r["symbol"] for r in closed_now}
@@ -402,6 +457,11 @@ def apply_scan(state: Dict[str, Any], quotes: Dict[str, Dict[str, Any]], now: fl
     if why in ("below", "no_rate"):
       continue
     qualifying += 1
+    if why == "depth" and book_for is not None and walks < _BOOK_WALKS_PER_SCAN and len(open_rows) < max_open:
+      walks += 1
+      book = book_for(q["symbol"])
+      if book:
+        row, why = entry_check(q, now, payments_to_cover=payments_to_cover, notional=notional, book=book)
     if row is None:
       skipped[why] = skipped.get(why, 0) + 1
       continue
@@ -780,14 +840,20 @@ class HedgedCarryShadow:
     self._scan_failures = 0
     self._last_scan = now
     quotes = parse_quotes(contracts, spot, fut, now, reachable=self._reachable)
+
+    def _book(fsym: str) -> Optional[Dict[str, Any]]:
+      q = quotes.get(fsym) or {}
+      return self._read_book(q.get("spot"), fsym, budget)
+
     result = apply_scan(
       state, quotes, now,
       payments_to_cover=float(self.cfg.payments_to_cover), notional=float(self.cfg.notional_usdt),
-      max_open=int(self.cfg.max_open), decide_window_sec=self.scan_sec + self._poll,
+      max_open=int(self.cfg.max_open), decide_window_sec=self.scan_sec + self._poll, book_for=_book,
     )
     for row in result["opened"]:
-      logger.info("HEDGED CARRY: OPEN %s (virtual) settled rate %+.4f%% per %sh, round trip %.3f%%, covered in %.1f settlements",
-                  row.get("spot"), float(row["entryRate"]) * 100.0, _hours(row.get("intervalH")),
+      logger.info("HEDGED CARRY: OPEN %s (virtual%s) settled rate %+.4f%% per %sh, round trip %.3f%%, covered in %.1f settlements",
+                  row.get("spot"), ", filled from the book" if row.get("fromBook") else "",
+                  float(row["entryRate"]) * 100.0, _hours(row.get("intervalH")),
                   float(row["estCostPct"]), float(row["coverPayments"]))
     for row in result["closed"]:
       parts = row.get("parts") or {}
@@ -798,6 +864,22 @@ class HedgedCarryShadow:
                   abs(float(parts.get("spreadPct") or 0.0)), float(parts.get("basisPct") or 0.0),
                   ", funding still settling" if row.get("due") else "")
     return result
+
+  def _read_book(self, spot_symbol: Optional[str], fsym: str, budget: Any) -> Optional[Dict[str, Any]]:
+    """Both depth-20 books for one pair (two public calls inside the budget), or None. Never raises."""
+    if not spot_symbol or _spent(budget):
+      return None
+    try:
+      spot = self._spot.get_orderbook_levels(spot_symbol, 20) or {}
+      if _spent(budget):
+        return None
+      perp = self._fut.get_orderbook(fsym, 20) or {}
+    except Exception as exc:
+      self._warn("book", "HEDGED CARRY: order book unavailable (%s); thin pairs are skipped and closes use the "
+                 "top of book while this repeats", exc)
+      return None
+    return {"spotAsks": spot.get("asks"), "spotBids": spot.get("bids"),
+            "perpBids": perp.get("bids"), "perpAsks": perp.get("asks")}
 
   def _log_hourly(self, state: Dict[str, Any], now: float) -> None:
     if now - self._last_log < _LOG_SEC:

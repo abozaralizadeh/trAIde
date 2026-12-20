@@ -796,7 +796,7 @@ Paper pairs only. Nothing here can place an order (see [Hedged Carry Shadow](#he
 | `HEDGED_CARRY_MODE` | `shadow` | `off` \| `shadow` (track virtual spot+perp pairs and report them) |
 | `HEDGED_CARRY_SCAN_MIN` | `15` | Minutes between scans (three public calls). Must stay under 60, the shortest funding interval, so every pair gets an exit check before each settlement |
 | `HEDGED_CARRY_PAYMENTS_TO_COVER` | `10` | Enter when the settled rate pays the pair's own round trip (4 taker fees + both spreads, read live) within this many settlements. Wide on purpose: the report's bands show which part of the range pays |
-| `HEDGED_CARRY_NOTIONAL_USDT` | `25` | One virtual pair's spot size. A pair only "fills" if one contract lot fits inside it and both books have the size at the top. Local only, never published |
+| `HEDGED_CARRY_NOTIONAL_USDT` | `25` | One virtual pair's spot size. A pair only "fills" if one contract lot fits inside it and both books have the size (walking the depth-20 books when the top is thin). Local only, never published |
 | `HEDGED_CARRY_MAX_OPEN` | `10` | Virtual pairs open at once (bounds the funding-history reads) |
 | `HEDGED_CARRY_LIVE_MIN_N` / `HEDGED_CARRY_LIVE_MIN_T` | `20` / `2.0` | When the report calls the record ready for the owner's live review. It changes nothing by itself |
 
@@ -1037,7 +1037,9 @@ funding, spot tickers, futures tickers). A pair opens at the spot ASK and the pe
 BID and the perp ASK, so both spreads are paid, plus four taker fees at the exchange's own per-symbol rates
 (spot fee class included, no VIP or KCS discount). Funding is credited only from the exchange's settled
 history, on each contract's own 1h / 4h / 8h clock. A pair only fills if this account could put it on: one
-contract lot inside `HEDGED_CARRY_NOTIONAL_USDT` and enough size at the top of both books.
+contract lot inside `HEDGED_CARRY_NOTIONAL_USDT` and enough size in both books. When the top level is too thin,
+it reads the depth-20 books (up to four candidates a scan), fills at the average price of walking them and
+checks the bar again at that cost. Closes walk the books the same way.
 
 **One entry rule, one exit rule.** Enter when the rate that just settled pays the pair's round trip within
 `HEDGED_CARRY_PAYMENTS_TO_COVER` settlements and the rate forming now isn't negative, cheapest to cover first.

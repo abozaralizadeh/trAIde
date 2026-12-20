@@ -665,3 +665,80 @@ class TestRanking:
 
   def test_an_empty_record_logs_plainly(self):
     assert "no closed pairs yet" in hc.log_line(_report(hc.new_state(NOW)))
+
+
+# ── walking the books when the top level is too thin ────────────────────────
+
+def _book(spot_asks=((100.01, 0.05), (100.03, 1)), perp_bids=((100.10, 1), (100.08, 50)),
+          spot_bids=((99.99, 0.05), (99.97, 1)), perp_asks=((100.12, 1), (100.14, 50))):
+  return {"spotAsks": [list(x) for x in spot_asks], "perpBids": [list(x) for x in perp_bids],
+          "spotBids": [list(x) for x in spot_bids], "perpAsks": [list(x) for x in perp_asks]}
+
+
+class TestBookWalk:
+  def test_average_price_of_walking_the_levels(self):
+    assert hc.walk_book([[10, 1], [11, 1]], 1.5) == pytest.approx((10 + 5.5) / 1.5)
+    assert hc.walk_book([["10", "2"]], 1) == pytest.approx(10)
+    assert hc.walk_book([[10, 1]], 2) is None                    # the book runs out
+    assert hc.walk_book([], 1) is None and hc.walk_book([[10, 1]], 0) is None
+
+  def test_a_thin_top_fills_at_the_walked_price(self):
+    q = _q(spot={"size": 0.05}, fut={"size": 1})                 # 0.2 SOL and 2 lots needed
+    assert hc.entry_check(q, NOW, payments_to_cover=3, notional=25) == (None, "depth")
+    row, why = hc.entry_check(q, NOW, payments_to_cover=3, notional=25, book=_book())
+    assert why == "open" and row["fromBook"] is True
+    assert row["entrySpot"] == pytest.approx((0.05 * 100.01 + 0.15 * 100.03) / 0.2)
+    assert row["entryPerp"] == pytest.approx((1 * 100.10 + 1 * 100.08) / 2)
+    assert row["estCostPct"] > hc.round_trip_cost(q) * 100       # walking costs more than the top
+
+  def test_too_costly_to_walk_is_its_own_reason(self):
+    q = _q(spot={"size": 0.05}, fut={"size": 1})
+    deep = _book(spot_asks=((100.01, 0.05), (103.0, 1)))
+    assert hc.entry_check(q, NOW, payments_to_cover=3, notional=25, book=deep) == (None, "depth_cost")
+
+  def test_books_that_run_out_still_cannot_fill(self):
+    q = _q(spot={"size": 0.05}, fut={"size": 1})
+    assert hc.entry_check(q, NOW, payments_to_cover=3, notional=25, book=_book(spot_asks=((100.01, 0.05),)))[1] == "depth"
+
+  def test_the_close_walks_the_books_for_the_pairs_own_size(self):
+    row = _open_row()
+    closed = hc.close_pair(row, NOW + 3600, "funding_turned", book=_book())
+    assert closed["exitFromBook"] is True
+    assert closed["exitSpot"] == pytest.approx((0.05 * 99.99 + 0.15 * 99.97) / 0.2)
+    assert closed["exitPerp"] == pytest.approx((1 * 100.12 + 1 * 100.14) / 2)
+    top = hc.close_pair(_open_row(), NOW + 3600, "funding_turned")
+    assert closed["parts"]["spreadPct"] > top["parts"]["spreadPct"]
+
+  def test_a_scan_walks_only_a_few_thin_candidates(self):
+    rates = [0.004] * 8
+    contracts = [_contract(f"C{i}USDTM", rate_last=r) for i, r in enumerate(rates)]
+    spots = [_spot(f"C{i}-USDT", size=0.05) for i in range(len(rates))]
+    futs = [_fut(f"C{i}USDTM", size=1) for i in range(len(rates))]
+    quotes = hc.parse_quotes(contracts, spots, futs, NOW)
+    asked = []
+    out = _scan(hc.new_state(NOW), quotes, NOW, book_for=lambda f: asked.append(f) or _book())
+    assert len(asked) == hc._BOOK_WALKS_PER_SCAN and len(out["opened"]) == hc._BOOK_WALKS_PER_SCAN
+
+  def test_the_tracker_reads_both_books_inside_the_budget(self):
+    class BookFut(FakeFutures):
+      def get_orderbook(self, symbol, depth=20):
+        self.calls.append(("perp-book", symbol))
+        return {"bids": [[100.10, 1], [100.08, 50]], "asks": [[100.12, 1], [100.14, 50]]}
+
+    class BookSpot(FakeSpot):
+      def get_orderbook_levels(self, symbol, depth=20):
+        return {"asks": [["100.01", "0.05"], ["100.03", "1"]], "bids": [["99.99", "0.05"], ["99.97", "1"]]}
+
+    fut = BookFut(tickers=[_fut(size=1)])
+    t = _tracker(fut, spot=BookSpot([_spot(size=0.05)]))
+    out = t.step()
+    assert [r["symbol"] for r in out["opened"]] == ["SOLUSDTM"] and out["opened"][0]["fromBook"]
+    assert ("perp-book", "SOLUSDTM") in fut.calls
+
+  def test_a_failing_book_read_skips_the_pair_and_never_raises(self):
+    class BadSpot(FakeSpot):
+      def get_orderbook_levels(self, symbol, depth=20):
+        raise RuntimeError("down")
+
+    t = _tracker(FakeFutures(tickers=[_fut(size=1)]), spot=BadSpot([_spot(size=0.05)]))
+    assert t.step()["opened"] == []

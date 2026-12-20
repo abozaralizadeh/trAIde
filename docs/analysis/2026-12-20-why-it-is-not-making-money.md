@@ -69,7 +69,7 @@ Option 1 is built as a shadow (`src/hedged_carry.py`, `HEDGED_CARRY_MODE=shadow`
 
 The first live scan corrected the replay above. The replay charged a fee-only 0.32% round trip. On the live books the coins paying extreme funding were thin: round trips of 2-12% once both spreads are paid (EDU's perp 6.6% wide, 2Z's 7.6%, checked on the depth-20 book, not just the ticker). Out of 448 priced pairs none paid its round trip within 3 settlements; the nearest was about 4. Liquid coins had tight books but ordinary funding (BTC about 0.03% per 8h against a 0.32% round trip, about 11 settlements, and its lot doesn't fit a 25 USDT pair anyway).
 
-So the shadow's bar is wide (10 settlements) and every pair stores its cover ratio. Its bands will show which range pays, and that's where a live bar would come from. Expect most pairs to open well under water: the spread is paid on day one and the funding has to earn it back. `liveReview.ready` turns true at t >= 2 on >= 20 closed pairs, and it's a flag for a review, not a switch.
+The candidates were also thin at the very top, so the shadow reads the depth-20 books for a few of them each scan and fills at the average price of walking them (the first such scan opened ESIM and DEEP that way, at round trips of 2.9% and 1.9%, and turned two others down because walking cost too much). So the shadow's bar is wide (10 settlements) and every pair stores its cover ratio. Its bands will show which range pays, and that's where a live bar would come from. Expect most pairs to open well under water: the spread is paid on day one and the funding has to earn it back. `liveReview.ready` turns true at t >= 2 on >= 20 closed pairs, and it's a flag for a review, not a switch.
 
 ## How to reproduce
 
