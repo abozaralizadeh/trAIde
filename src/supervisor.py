@@ -25,6 +25,7 @@ from .edge import (
 )
 from .jev import dual_run_report
 from .judge import judge_report
+from .hedged_carry import report_from_store as hedged_carry_report
 from .memory import MemoryStore
 
 logger = logging.getLogger(__name__)
@@ -221,6 +222,18 @@ def run_supervisor_agent(
     explore counts. Status per backend (ok / error, latency). Never relay the judge's record to the trading
     agent unasked."""
     return judge_report(memory, cfg, cost_pct=probe_cost_pct(memory, cfg))
+
+  @function_tool
+  async def get_hedged_carry_report() -> Dict[str, Any]:
+    """REPORT-ONLY, PAPER ONLY: the hedged cash-and-carry shadow (HEDGED_CARRY_MODE). Virtual pairs of long spot
+    + short perp on one coin, opened when the settled funding rate pays four taker fees plus both spreads within
+    paymentsToCover settlements and closed before a settlement that would go against the short; priced at live
+    bid/ask with the exchange's settled funding. Closed: n, net % per pair, t, win share, average funding / fees
+    / spread / basis, median hold, return per day of capital in use; open pairs marked to their exit quotes;
+    bands by entry rate vs cost; survival of the short leg (worst move against it, highest safe leverage); and
+    liveReview (ready at t >= 2 on >= 20 closed pairs). It never trades: nothing goes live without new code
+    and the owner's yes. Never relay it to the trading agent unasked."""
+    return hedged_carry_report(memory, cfg)
 
   @function_tool
   async def get_positions() -> Dict[str, Any]:
@@ -510,6 +523,9 @@ def run_supervisor_agent(
     "report-only evidence for the OWNER: do not relay it to the trading agent unless the owner asks\n"
     "- Read the judge report (get_judge_report): a decision model that judges each LLM call blind to its side "
     "and triages flat-book runs. Report-only evidence for the OWNER: do not relay it to the trading agent\n"
+    "- Read the hedged-carry shadow (get_hedged_carry_report): PAPER pairs of long spot + short perp held while "
+    "funding pays the short, priced at live quotes with settled funding and four fees. It never trades; say so "
+    "when asked, and do not relay it to the trading agent\n"
     "- Read source code files\n"
     "- View non-secret configuration\n"
     "- Fetch live KuCoin account balances and positions\n"
@@ -559,6 +575,7 @@ def run_supervisor_agent(
       get_gate_scoreboard,
       get_dual_run_report,
       get_judge_report,
+      get_hedged_carry_report,
       get_positions,
       get_recent_decisions,
       get_recent_trades,

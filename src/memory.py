@@ -1852,6 +1852,29 @@ class MemoryStore:
       archive = self._read().get("jev_archive")
     return copy.deepcopy(archive) if isinstance(archive, dict) else {}
 
+  def set_hedged_carry_state(self, state: Dict[str, Any]) -> bool:
+    """Save the hedged-carry shadow's book of VIRTUAL pairs (src/hedged_carry.py: open pairs, closed pairs
+    capped there, the last scan). Local only; the dashboard reads ``hedged_carry.report``, which publishes
+    ratios and never the sizes stored here. Never raises."""
+    try:
+      clean = json.loads(json.dumps(state, default=str))
+      if not isinstance(clean, dict):
+        return False
+      with self._lock:
+        data = self._read()
+        data["hedged_carry"] = clean
+        self._write(data)
+      return True
+    except Exception as exc:
+      logger.warning("HEDGED CARRY state not recorded (%s)", exc)
+      return False
+
+  def hedged_carry_state(self) -> Dict[str, Any]:
+    """The hedged-carry shadow's stored state ({} before its first scan)."""
+    with self._lock:
+      state = self._read().get("hedged_carry")
+    return copy.deepcopy(state) if isinstance(state, dict) else {}
+
   def trader_for_order(self, order_id: Any = None, client_oid: Any = None) -> Optional[str]:
     """Which trader placed an entry order (its trade record's ``entryContext.trader``), or None if unknown."""
     oid, coid = str(order_id or "").strip(), str(client_oid or "").strip()

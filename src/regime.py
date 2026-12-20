@@ -500,8 +500,8 @@ def funding_carry_setup(funding_rate, cost_pct, *, payments_to_cover: float = 2.
   of funding per 4h while price fell further, -1.13% net per call, t -2.6; carry shorts -0.33%). So the
   note states that plainly; the extreme rate is a POSITIONING reading the model must still make a
   direction case on. The hedged version was replayed on 45 days of KuCoin settlements (Dec 2026): about
-  +0.1-0.3% of notional per trade after four legs of fees, t ~1, one leg mismatch of -11%, so it was
-  not built.
+  +0.1-0.3% of notional per trade after four legs of fees, t ~1, one leg mismatch of -11%. It now runs on
+  paper only (src/hedged_carry.py), which never touches this note or the trading agent.
 
   Settlements are NOT on one clock: KuCoin quotes the interval per contract (1h, 4h or 8h, shortened
   when funding is extreme), and ``funding_rate`` is the rate per settlement on that clock.

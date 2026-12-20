@@ -45,6 +45,7 @@ from .edge import (
 from .regime import coherent_risk_fraction, macro_event_entry_block, macro_event_window
 from .jev import dual_run_report, row_trader
 from .judge import judge_report
+from .hedged_carry import report_from_store as hedged_carry_report
 from .memory import MAX_SIGNAL_PROBES, MemoryStore
 from .utils import normalize_symbol as _normalize_symbol
 
@@ -276,6 +277,7 @@ class DashboardPublisher:
       "exitDiscipline": self._build_exit_discipline(memory),
       "dualRun": self._build_dual_run(memory, cfg),
       "judge": self._build_judge(memory, cfg),
+      "hedgedCarry": self._build_hedged_carry(memory, cfg),
       "drawdownPct": dd_total,
       "openPositions": len(pos_list),
       "positions": pos_list,
@@ -631,6 +633,16 @@ class DashboardPublisher:
     except Exception as exc:  # pragma: no cover - defensive
       logger.debug("judge panel unavailable: %s", exc)
       return {"mode": getattr(getattr(cfg, "judge", None), "mode", "off")}
+
+  def _build_hedged_carry(self, memory: MemoryStore, cfg) -> Dict[str, Any]:
+    """The hedged-carry shadow panel (``hedged_carry.report``): virtual spot+perp pairs, % of each pair's own
+    notional, counts, hours and ratios. Built field by field there, so the stored sizes never leave the bot,
+    in any disclosure mode. Never raises."""
+    try:
+      return hedged_carry_report(memory, cfg)
+    except Exception as exc:  # pragma: no cover - defensive
+      logger.debug("hedged carry panel unavailable: %s", exc)
+      return {"mode": getattr(getattr(cfg, "hedged_carry", None), "mode", "off")}
 
   def _allow_usd(self) -> bool:
     return self.cfg.disclosure in ("absolute", "both")

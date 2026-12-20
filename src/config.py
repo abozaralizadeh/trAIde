@@ -253,6 +253,34 @@ class JudgeConfig:
   triage_min_useful: int = 30        # ...of which at least this many put a call on record
 
 
+HEDGED_CARRY_MODES = ("off", "shadow")
+
+
+@dataclass
+class HedgedCarryConfig:
+  """The hedged cash-and-carry shadow (src/hedged_carry.py, Dec 20 2026): long spot + short perp held while
+  funding pays the short, tracked on VIRTUAL pairs at live quotes with settled funding and four taker fees.
+  It never places an order. ``shadow`` records and reports (dashboard, Supervisor, hourly log); ``off``
+  tracks nothing. Going live would need its own code and the owner's yes; ``live_min_n`` / ``live_min_t``
+  only set when the report says the record is ready for that review.
+  """
+  mode: str = "shadow"               # off | shadow (paper pairs only)
+  # Minutes between universe scans (three public calls). Must stay under the shortest funding interval
+  # (1h on KuCoin) so every open pair gets an exit decision before each settlement.
+  scan_min: float = 15.0
+  # Enter when the rate that just settled pays the pair's round trip (4 taker fees + both spreads, read live)
+  # within this many settlements. WIDE ON PURPOSE: the shadow costs nothing, and its bands by coverPayments are
+  # how a live bar gets chosen. The replayed bar (~3: 0.1% against a fee-only 0.32% round trip) opened nothing
+  # on Dec 20 2026, because the extreme rates sit on thin books whose spreads make the round trip 2-12%.
+  payments_to_cover: float = 10.0
+  # One virtual pair's spot notional (USDT): what this account could really put on, so a pair "fills" only
+  # when one contract lot fits inside it and both books have the size. Local only, never published.
+  notional_usdt: float = 25.0
+  max_open: int = 10                 # virtual pairs open at once (bounds the per-settlement history reads)
+  live_min_n: int = 20               # the owner's bar for a live review: closed pairs...
+  live_min_t: float = 2.0            # ...and t of net per pair
+
+
 @dataclass
 class EdgeConfig:
   """Adaptive edge controller (src/edge.py) — risk posture derived from rolling realized results.
@@ -540,6 +568,7 @@ class AppConfig:
   edge: EdgeConfig = field(default_factory=EdgeConfig)
   jev: JevConfig = field(default_factory=JevConfig)
   judge: JudgeConfig = field(default_factory=JudgeConfig)
+  hedged_carry: HedgedCarryConfig = field(default_factory=HedgedCarryConfig)
 
 
 def load_config() -> AppConfig:
@@ -781,6 +810,15 @@ def load_config() -> AppConfig:
       triage_min_runs=int(os.getenv("JUDGE_TRIAGE_MIN_RUNS", "200")),
       triage_min_useful=int(os.getenv("JUDGE_TRIAGE_MIN_USEFUL", "30")),
     ),
+    hedged_carry=HedgedCarryConfig(
+      mode=os.getenv("HEDGED_CARRY_MODE", "shadow").strip().lower() or "shadow",
+      scan_min=float(os.getenv("HEDGED_CARRY_SCAN_MIN", "15")),
+      payments_to_cover=float(os.getenv("HEDGED_CARRY_PAYMENTS_TO_COVER", "10")),
+      notional_usdt=float(os.getenv("HEDGED_CARRY_NOTIONAL_USDT", "25")),
+      max_open=int(os.getenv("HEDGED_CARRY_MAX_OPEN", "10")),
+      live_min_n=int(os.getenv("HEDGED_CARRY_LIVE_MIN_N", "20")),
+      live_min_t=float(os.getenv("HEDGED_CARRY_LIVE_MIN_T", "2.0")),
+    ),
   )
 
   validate_config(config)
@@ -877,6 +915,19 @@ def validate_config(cfg: AppConfig) -> None:
     invalid.append(f"JUDGE_TRIAGE_MAX_SKIP_MIN={judge.triage_max_skip_min} (must be >0)")
   if judge.triage_min_runs < 1 or judge.triage_min_useful < 1:
     invalid.append("JUDGE_TRIAGE_MIN_RUNS and JUDGE_TRIAGE_MIN_USEFUL must be >=1")
+  hc = cfg.hedged_carry
+  if hc.mode not in HEDGED_CARRY_MODES:
+    invalid.append(f"HEDGED_CARRY_MODE={hc.mode} (must be one of {', '.join(HEDGED_CARRY_MODES)})")
+  if not (1.0 <= hc.scan_min < 60.0):
+    invalid.append(f"HEDGED_CARRY_SCAN_MIN={hc.scan_min} (must be >=1 and <60: under the shortest funding interval)")
+  if hc.payments_to_cover <= 0:
+    invalid.append(f"HEDGED_CARRY_PAYMENTS_TO_COVER={hc.payments_to_cover} (must be >0)")
+  if hc.notional_usdt <= 0:
+    invalid.append(f"HEDGED_CARRY_NOTIONAL_USDT={hc.notional_usdt} (must be >0)")
+  if hc.max_open < 1:
+    invalid.append(f"HEDGED_CARRY_MAX_OPEN={hc.max_open} (must be >=1)")
+  if hc.live_min_n < 2 or hc.live_min_t <= 0:
+    invalid.append("HEDGED_CARRY_LIVE_MIN_N must be >=2 and HEDGED_CARRY_LIVE_MIN_T >0")
 
   if invalid:
     raise ValueError(

@@ -63,6 +63,14 @@ There's no evidence-backed change inside the directional design. Ranked options:
 2. **Keep the stand-aside as the referee.** It already zero-stakes continuation, carry and range_edge on their own records, and it will re-open a family the moment its calls start paying. Quiet weeks are the system working.
 3. **Re-test a daily trend family after a real bull phase.** The 20-day rule lost here, but it's the best-documented directional edge.
 
+## Update, same day: the hedged carry runs on paper
+
+Option 1 is built as a shadow (`src/hedged_carry.py`, `HEDGED_CARRY_MODE=shadow`). It never places an order. Every 15 minutes it reads three public lists, opens virtual spot+perp pairs at the spot ask and perp bid, closes them at the spot bid and perp ask, charges four taker fees at the exchange's own rates and credits funding only from the settled history. Results go to the dashboard (`hedgedCarry`), the Supervisor and an hourly log line, never to the trading agent.
+
+The first live scan corrected the replay above. The replay charged a fee-only 0.32% round trip. On the live books the coins paying extreme funding were thin: round trips of 2-12% once both spreads are paid (EDU's perp 6.6% wide, 2Z's 7.6%, checked on the depth-20 book, not just the ticker). Out of 448 priced pairs none paid its round trip within 3 settlements; the nearest was about 4. Liquid coins had tight books but ordinary funding (BTC about 0.03% per 8h against a 0.32% round trip, about 11 settlements, and its lot doesn't fit a 25 USDT pair anyway).
+
+So the shadow's bar is wide (10 settlements) and every pair stores its cover ratio. Its bands will show which range pays, and that's where a live bar would come from. Expect most pairs to open well under water: the spread is paid on day one and the funding has to earn it back. `liveReview.ready` turns true at t >= 2 on >= 20 closed pairs, and it's a flag for a review, not a switch.
+
 ## How to reproduce
 
 The scripts used are in the session scratchpad (not committed): `pull_funding.py` (45 days of settled funding), `sim_carry.py` / `basis.py` (hedged carry with real prices), `longer.py` (calls at 4h/24h/72h vs the 20-day rule), and `fade.py`, `sweep.py`, `closestop.py` (short calls de-overlapped, replayed with stops). Futures klines are `[ts, open, high, low, close]`, and each script asserts that high is the row max.

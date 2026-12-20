@@ -47,3 +47,7 @@ for _judge_var in ("JUDGE_ENDPOINT", "JUDGE_API_KEY", "JUDGE_MODEL", "JUDGE_CONT
 # for the session, so no test that ever drives trading_loop can kill the test run. Its own tests build one
 # explicitly, with a fake exit.
 os.environ["LOOP_WATCHDOG_MIN"] = "0"
+
+# The hedged-carry shadow (src/hedged_carry.py) scans public market lists from the poll loop. Pin it off for the
+# session, so no loop test reaches it through the config default; its own tests build one on fake clients.
+os.environ["HEDGED_CARRY_MODE"] = "off"

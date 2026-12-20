@@ -16,13 +16,14 @@ from agents import set_default_openai_client
 from agents.tracing import (get_trace_provider)
 from .agent import (
   TradingSnapshot, run_trading_agent, setup_tracing, setup_lstracing, _build_openai_client,
-  _to_futures_symbol,
+  _to_futures_symbol, _bot_can_trade,
 )
 from .analytics import flow_reading_max_age_sec, market_state, taker_flow_summary
 from .redact import install_log_redaction
 from .config import load_config
 from .dashboard_publisher import DashboardPublisher
 from .edge import gate_scoreboard_from_store, gate_scoreboard_log_line, gate_state_cells, probe_cost_pct
+from .hedged_carry import HedgedCarryShadow
 from .kucoin import KucoinClient, KucoinFuturesClient, KucoinAccount, KucoinTicker
 from .memory import (
   EXIT_PROBE_EXPIRE_HOURS,
@@ -1491,6 +1492,34 @@ class _MarketStateClock:
       return dict(self._value)
 
 
+def _make_hedged_carry_shadow(cfg, memory, kucoin, kucoin_futures, *, time_fn: Callable[[], float] = time.time):
+  """The hedged-carry shadow (src/hedged_carry.py) as the loop runs it: paper pairs only, never an order.
+
+  Its reads run in the measurement step on the survival thread, so both clients are the short-timeout
+  measurement clones (never the 15s order clients), and reachability is the bot's ONE check
+  (agent._bot_can_trade) over the cached spot list, peeked without fetching; before the screener has
+  filled that cache, the same predicate runs over the spot pairs the scan itself saw quoted.
+  """
+  from .tools import _SPOT_SYMBOLS
+
+  spot = None
+  if kucoin is not None:
+    make = getattr(kucoin, "with_timeout", None)
+    try:
+      spot = make(_MEASURE_TIMEOUT_SEC) if callable(make) else kucoin
+    except Exception as exc:
+      logger.warning("HEDGED CARRY: short-timeout spot client unavailable (%s), using the default timeout", exc)
+      spot = kucoin
+
+  def _reachable(fsym: str, quoted: set) -> Optional[bool]:
+    return _bot_can_trade(fsym, _SPOT_SYMBOLS.peek(kucoin) or quoted)
+
+  return HedgedCarryShadow(
+    cfg.hedged_carry, memory, spot, _measurement_client(kucoin_futures),
+    poll_interval_sec=float(cfg.trading.poll_interval_sec or 60), reachable=_reachable, time_fn=time_fn,
+  )
+
+
 def _make_trade_context_lookup(memory, kucoin_futures, *, time_fn: Callable[[], float] = time.time):
   """ProtectionManager's ``trade_context_lookup``: position_context.trade_context on the live clock.
 
@@ -1799,6 +1828,10 @@ async def trading_loop(
     min_turnover=cfg.trading.screener_min_turnover_usd_24h,
     min_age_days=cfg.trading.min_futures_listing_age_days,
   )
+  # Hedged cash-and-carry, SHADOW ONLY: virtual spot+perp pairs at live quotes with settled funding and four
+  # taker fees, run from the measurement step (budgeted). Never places an order; report-only.
+  _hedged_carry = _make_hedged_carry_shadow(cfg, memory, kucoin, kucoin_futures)
+  logger.info(_hedged_carry.startup_line())
 
   protection = ProtectionManager(
     cfg.profit_protection, kucoin_futures, notifier=notifier,
@@ -2352,6 +2385,12 @@ async def trading_loop(
         _market_state.refresh()
     except Exception as exc:  # refresh is total; belt and braces
       logger.warning("MARKET STATE: refresh step failed (%s)", exc)
+    # Hedged-carry shadow: funding for virtual pairs past a settlement, then (every HEDGED_CARRY_SCAN_MIN)
+    # one scan of three public calls. Last in the budget on purpose: it is the least urgent measurement.
+    try:
+      _hedged_carry.step(_measure_budget)
+    except Exception as exc:  # step is total; belt and braces
+      logger.warning("HEDGED CARRY: step failed (%s)", exc)
     if _measure_budget.deferred:
       logger.warning("MEASUREMENT BUDGET: %.0fs spent this poll; %d exchange call(s) deferred to later polls "
                      "(their rows wait, and are written off only past their settle tolerance)",

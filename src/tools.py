@@ -164,6 +164,12 @@ class _SpotSymbolCache:
       self._client, self._ts, self._symbols, self._failed = client, current, symbols, None
     return symbols
 
+  def peek(self, client: Any) -> set[str] | None:
+    """The cached list for ``client`` without ever fetching (stale is fine: listings change slowly), or None.
+    For readers on the poll thread (the hedged-carry shadow), which must never wait on this 0.7MB call."""
+    with self._lock:
+      return self._symbols if self._client is client else None
+
 
 _SPOT_SYMBOLS = _SpotSymbolCache()
 

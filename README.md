@@ -14,6 +14,7 @@ Three specialized agents collaborate in a continuous loop: a **Trading Agent** t
 - [Supervisor Agent](#supervisor-agent-interactive-telegram-bot)
 - [Jev Dual Run](#jev-dual-run-a-second-trader) — a second, classifier trader (typesafe.ai Jev) on the same order path
 - [The Judge](#the-judge-a-helper-for-luna): a decision model that helps the LLM instead of trading next to it
+- [Hedged Carry Shadow](#hedged-carry-shadow-paper-only): long spot + short perp paid by funding, tracked on paper pairs only
 - [Backtesting](#backtesting)
 - [How the Main Loop Works](#how-the-main-loop-works)
 - [Project Structure](#project-structure)
@@ -167,7 +168,7 @@ The bot does not run one strategy. Every entry declares which **playbook** (`set
 | `range_edge` | Buy support / sell resistance inside a defined range | Yes |
 | `funding_carry` | Take the side the funding transfer **pays**, on the contract's own settlement clock (1h, 4h or 8h) | **Yes**. One leg, no hedge, so the price move usually outweighs the transfer |
 
-`funding_carry` used to be sold as the one playbook that doesn't need the direction call to be right. That's only true of the HEDGED trade (long spot + short perp). The bot holds one leg, and on its own record carry longs collected +0.37% of funding per 4h and still lost -1.13% net per call, because the side paying funding is often the one price keeps favouring. Since Dec 20 2026 the prompt, the `fundingSetup` note and the order tool say so, and a test pins it. The evidence, and why the hedged version wasn't built, is in [docs/analysis/2026-12-20-why-it-is-not-making-money.md](docs/analysis/2026-12-20-why-it-is-not-making-money.md).
+`funding_carry` used to be sold as the one playbook that doesn't need the direction call to be right. That's only true of the HEDGED trade (long spot + short perp). The bot holds one leg, and on its own record carry longs collected +0.37% of funding per 4h and still lost -1.13% net per call, because the side paying funding is often the one price keeps favouring. Since Dec 20 2026 the prompt, the `fundingSetup` note and the order tool say so, and a test pins it. The evidence is in [docs/analysis/2026-12-20-why-it-is-not-making-money.md](docs/analysis/2026-12-20-why-it-is-not-making-money.md). The hedged version now runs on paper only: see [Hedged Carry Shadow](#hedged-carry-shadow-paper-only).
 
 #### How a playbook earns (or loses) its capital
 
@@ -786,6 +787,19 @@ OTLP export for Azure Monitor is supported via `OTEL_EXPORTER_OTLP_ENDPOINT` and
 | `JUDGE_TRIAGE_MAX_SKIP_MIN` | `60` | Live: never go longer than this without a full run |
 | `JUDGE_TRIAGE_MIN_RUNS` / `JUDGE_TRIAGE_MIN_USEFUL` | `200` / `30` | Live: labelled runs (and how many of them made a call) before triage may skip anything. It also needs its AUC to beat 0.5 at t ≥ 2 (no knob) |
 
+### Hedged Carry Shadow
+
+Paper pairs only. Nothing here can place an order (see [Hedged Carry Shadow](#hedged-carry-shadow-paper-only)).
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `HEDGED_CARRY_MODE` | `shadow` | `off` \| `shadow` (track virtual spot+perp pairs and report them) |
+| `HEDGED_CARRY_SCAN_MIN` | `15` | Minutes between scans (three public calls). Must stay under 60, the shortest funding interval, so every pair gets an exit check before each settlement |
+| `HEDGED_CARRY_PAYMENTS_TO_COVER` | `10` | Enter when the settled rate pays the pair's own round trip (4 taker fees + both spreads, read live) within this many settlements. Wide on purpose: the report's bands show which part of the range pays |
+| `HEDGED_CARRY_NOTIONAL_USDT` | `25` | One virtual pair's spot size. A pair only "fills" if one contract lot fits inside it and both books have the size at the top. Local only, never published |
+| `HEDGED_CARRY_MAX_OPEN` | `10` | Virtual pairs open at once (bounds the funding-history reads) |
+| `HEDGED_CARRY_LIVE_MIN_N` / `HEDGED_CARRY_LIVE_MIN_T` | `20` / `2.0` | When the report calls the record ready for the owner's live review. It changes nothing by itself |
+
 ## Telegram Notifications
 
 Get real-time updates on your phone for every trading decision, order execution, and error.
@@ -845,6 +859,7 @@ Talk back to the bot. The Supervisor Agent listens for your Telegram messages, p
 - **Read the edge scoreboard** -- `get_edge_scoreboard` returns each playbook's measured edge per family **and per side** (n, net of cost, SE, t, verdict) with the `standAside` / `stake` the order path applies right now, plus per-model confidence informativeness — so "why did it refuse continuation?" and "does the new model's confidence mean anything?" have a direct answer.
 - **Read the dual-run report** -- `get_dual_run_report` compares the LLM trader and the Jev trader (see [Jev Dual Run](#jev-dual-run-a-second-trader)), each on its own calls over the same window. Report-only: not relayed to the trading agent unless you ask.
 - **Read the judge report**: `get_judge_report` shows how the judge's blind read ranks the LLM's calls next to the LLM's own confidence, and what run triage would save and miss (see [The Judge](#the-judge-a-helper-for-luna)). Report-only.
+- **Read the hedged-carry shadow**: `get_hedged_carry_report` shows the paper spot+perp pairs, their record and whether it's ready for a live review (see [Hedged Carry Shadow](#hedged-carry-shadow-paper-only)). Paper only.
 - **Web search** -- search the web for market context, news, or any other information.
 - **Write notes for the trading agent** -- influence the trading agent's behavior:
   - **Temporary notes** (one-time, highest priority): injected into the trading agent's system prompt on the next run only, then auto-deleted. These override any conflicting rules. Example: "Close all BTC positions immediately."
@@ -1009,6 +1024,45 @@ rho=…) bands […] agree=… shrink=off | triage 24h asked=… useful=… woul
 logs one WARNING per outage. Dashboard: the **Second opinion** panel (`judge` in the blob: both model names, each backend's health, the judge's record next to Luna's confidence, the control's record on the same calls, and run triage). Supervisor:
 `get_judge_report`. Every deploy runs `scripts/judge_smoke.py` once, which says whether the endpoint answers.
 
+## Hedged Carry Shadow (paper only)
+
+The carry with real evidence behind it is the HEDGED one: buy the coin on spot, short the same amount on the
+perp, and collect funding while the two legs cancel each other's price move. It's small (BTC/ETH roughly
+6-11% a year in 2020-24 at low fees, about 4% in 2025) and nobody should trust it at this account size on a
+45-day replay. So `src/hedged_carry.py` runs it on paper, inside the live bot, and keeps score. It never
+places an order.
+
+**How a virtual pair is priced.** Every 15 minutes one scan reads three public lists (contracts with their
+funding, spot tickers, futures tickers). A pair opens at the spot ASK and the perp BID and closes at the spot
+BID and the perp ASK, so both spreads are paid, plus four taker fees at the exchange's own per-symbol rates
+(spot fee class included, no VIP or KCS discount). Funding is credited only from the exchange's settled
+history, on each contract's own 1h / 4h / 8h clock. A pair only fills if this account could put it on: one
+contract lot inside `HEDGED_CARRY_NOTIONAL_USDT` and enough size at the top of both books.
+
+**One entry rule, one exit rule.** Enter when the rate that just settled pays the pair's round trip within
+`HEDGED_CARRY_PAYMENTS_TO_COVER` settlements and the rate forming now isn't negative, cheapest to cover first.
+Positive funding only (the reverse pair needs borrowed spot). Exit at the last scan before a settlement whose
+forming rate is negative. No time stop, no take profit.
+
+**The first scan (Dec 20 2026) changed the picture.** The coins paying extreme funding sat on thin books: round
+trips of 2-12% once both spreads are paid (EDU's perp alone was 6.6% wide on the live book). The Dec 20 replay
+had assumed a fee-only 0.32%. At the replay's bar of about 3 settlements nothing qualified, so the shadow
+measures wide (10) and stores each pair's cover ratio. The report's bands then show which range really pays,
+and that's where a live bar would come from.
+
+**What it reports.** Closed pairs (scored once their funding has settled): net % per pair, t, win share,
+average funding / fees / spread / basis, median hold, return per day of capital in use. Open pairs marked to
+their exit quotes. Bands by cover ratio. The short leg's survival: the worst perp move seen against it and
+the highest leverage every pair would have survived (sampled per scan, so an upper bound). The pairs nearest
+the bar, so an empty book still says what it's waiting for. `liveReview.ready` turns true at t ≥ 2 on ≥ 20
+closed pairs, and that's only a flag: going live needs its own code (spot buy, perp short, margin) and the
+owner's yes.
+
+**Seeing it.** Start: `HEDGED CARRY: shadow, paper only (no orders): ...`. Each open and close logs one line;
+hourly: `HEDGED CARRY (shadow, paper only): open … | closed … net …/pair t … | live review: … | nearest: …`.
+Dashboard: `hedgedCarry` in the blob (percent and ratios only; sizes never leave the bot). Supervisor:
+`get_hedged_carry_report`. The trading agent never sees it (a test greps `agent.py` and `tools.py`).
+
 ## Backtesting
 
 Run strategy backtests on historical data with parameter sweeps.
@@ -1057,6 +1111,7 @@ src/
   supervisor.py        Supervisor agent tools (read logs, memory, config, edge + gate scoreboards, dual-run and judge reports, write notes)
   jev.py               Jev dual run (archived): state, code-built bracket, System One questions, the pass, the dual-run report
   judge.py             The judge: blind second opinion on each LLM call + run triage (Decisions API / Microsoft-Decision-1), scoring, report
+  hedged_carry.py      Hedged cash-and-carry SHADOW: virtual spot+perp pairs at live quotes, settled funding, four fees, report (never trades)
   telegram.py          Telegram notification sender (async, background thread)
   telegram_bot.py      Telegram long-polling bot for Supervisor Agent
   utils.py             Symbol normalization utilities

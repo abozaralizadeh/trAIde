@@ -109,6 +109,17 @@ class KucoinClient:
     self.api_passphrase = cfg.kucoin.passphrase
     self.base_url = cfg.kucoin.base_url.rstrip("/")
     self._time_offset_ms = 0
+    self._timeout = 15.0
+
+  def with_timeout(self, seconds: float) -> "KucoinClient":
+    """A shallow copy whose requests use ``seconds`` as the HTTP timeout (the original keeps 15s).
+
+    For the poll loop's MEASUREMENT reads only (the hedged-carry shadow's spot tickers), the same rule as
+    ``KucoinFuturesClient.with_timeout``: a public read on the survival thread costs seconds, never 15s.
+    """
+    clone = copy.copy(self)
+    clone._timeout = max(0.5, float(seconds))
+    return clone
 
   def _timestamp_ms(self) -> int:
     return int(time.time() * 1000 + self._time_offset_ms)
@@ -167,19 +178,19 @@ class KucoinClient:
         h.update(self._sign_headers(method, full_path, body))
       return h
 
-    response = requests.request(method, url, headers=_make_headers(), json=body, timeout=15)
+    response = requests.request(method, url, headers=_make_headers(), json=body, timeout=getattr(self, "_timeout", 15.0))
 
     # Retry once on timestamp drift errors after syncing time.
     if not response.ok and response.status_code == 400 and "Invalid KC-API-TIMESTAMP" in response.text:
       self._sync_time()
-      response = requests.request(method, url, headers=_make_headers(), json=body, timeout=15)
+      response = requests.request(method, url, headers=_make_headers(), json=body, timeout=getattr(self, "_timeout", 15.0))
 
     # Retry with exponential backoff for transient errors (429, 5xx).
     for delay in (1, 2):
       if response.ok or response.status_code not in (429, 500, 502, 503, 504):
         break
       time.sleep(delay)
-      response = requests.request(method, url, headers=_make_headers(), json=body, timeout=15)
+      response = requests.request(method, url, headers=_make_headers(), json=body, timeout=getattr(self, "_timeout", 15.0))
 
     if not response.ok:
       raise RuntimeError(f"Kucoin HTTP {response.status_code}: {response.text}")
@@ -391,6 +402,13 @@ class KucoinClient:
     )
     # API returns list of [time, open, close, high, low, volume, turnover].
     return data
+
+  def get_all_tickers(self) -> list[Dict[str, Any]]:
+    """Every spot pair's best bid/ask (``buy``/``sell``) and top sizes, 24h stats and taker fee rate x
+    coefficient (public /api/v1/market/allTickers, ~0.5MB; the hedged-carry shadow reads it per scan)."""
+    data = self._request("GET", "/api/v1/market/allTickers")
+    rows = data.get("ticker") if isinstance(data, dict) else None
+    return rows if isinstance(rows, list) else []
 
   def list_symbols(self) -> list[Dict[str, Any]]:
     """Every spot symbol with its trading flags (public /api/v2/symbols; ~0.7MB — callers cache it)."""
@@ -913,6 +931,11 @@ class KucoinFuturesClient:
     """List all active futures contracts."""
     data = self._request("GET", "/api/v1/contracts/active")
     return data or []
+
+  def get_all_tickers(self) -> list[Dict[str, Any]]:
+    """Every contract's best bid/ask and top sizes in CONTRACTS (public /api/v1/allTickers, ~0.2MB)."""
+    data = self._request("GET", "/api/v1/allTickers")
+    return data if isinstance(data, list) else []
 
   def get_funding_rate(self, symbol: str) -> Dict[str, Any]:
     """Get current funding rate and predicted next rate."""
