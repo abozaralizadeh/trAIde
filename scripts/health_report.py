@@ -28,7 +28,7 @@ os.environ.setdefault("TRAIDE_WSGI_AUTOSTART", "0")   # importing src.wsgi would
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 TS = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)")
-SECTIONS = ("log", "trades", "edge", "exits", "judge")
+SECTIONS = ("log", "trades", "edge", "exits", "judge", "carry")
 
 
 def _day(ts: float) -> str:
@@ -167,6 +167,18 @@ def section_judge(mem, cfg, cost: float, out) -> None:
     out(f" control {rep.get('controlModel')} n={ctl.get('n')} verdict={ctl.get('verdict')} rho={cr.get('rho')} t={cr.get('t')}")
 
 
+def section_carry(mem, cfg, out) -> None:
+  """The hedged-carry shadow (paper pairs only): the same line the bot logs hourly."""
+  from src import hedged_carry
+  rep = hedged_carry.report_from_store(mem, cfg)
+  if not rep.get("closed"):
+    out(f"CARRY (paper) mode={rep.get('mode')}")
+    return
+  out(f"CARRY (paper) {hedged_carry.log_line(rep)}")
+  for p in (rep.get("open") or {}).get("pairs") or []:
+    out(f" open {p['symbol']} {p['holdH']}h settled={p['settlements']} funding={p['fundingPct']} net={p['netPct']}")
+
+
 def main(argv=None) -> int:
   ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
   ap.add_argument("--memory", default=".agent_memory.json")
@@ -209,6 +221,8 @@ def main(argv=None) -> int:
       run("exits", lambda: section_exits(mem, print))
     if "judge" in wanted:
       run("judge", lambda: section_judge(mem, cfg, cost[0], print))
+    if "carry" in wanted:
+      run("carry", lambda: section_carry(mem, cfg, print))
   finally:
     shutil.rmtree(tmpdir, ignore_errors=True)
   return 0
