@@ -489,13 +489,19 @@ def funding_clock_from_rate(funding_rate_payload) -> tuple[float, float] | None:
 def funding_carry_setup(funding_rate, cost_pct, *, payments_to_cover: float = 2.0, interval_hours=None):
   """Flag a FUNDING-CARRY opportunity: take the side that is PAID to hold.
 
-  Every other playbook here is a prediction — it needs the direction call to be right. Funding carry is
-  the one edge in perpetuals that is *mechanical*: the exchange transfers value between longs and shorts
-  at every settlement regardless of which way price goes. Positive funding means longs pay shorts, so
-  the SHORT side is paid; negative funding means the LONG side is paid. It is also the best-documented
-  crypto edge in the literature — delta-neutral funding carry is reported at Sharpe ~2-6, against the
-  ambiguous "momentum, reversal, or both" picture for intraday technical signals, which is the regime
-  this bot has been fishing in while measuring no edge across 178 probes.
+  Positive funding means longs pay shorts, so the SHORT side is paid; negative funding means the LONG side
+  is paid. The well-documented carry edge is the HEDGED one (long spot + short perp, so price cancels),
+  and it is small (BTC/ETH ~6-11%/yr 2020-24 at low fees, ~4% in 2025, mostly basis convergence; He,
+  Manela, Ross & von Wachter). This bot holds ONE leg, so its carry is a directional trade with a funding
+  credit on top, and that version is a documented loser: across 1.73M settlements on 670 contracts the
+  price moved against the receiving side by more than the transfer (shorts collecting >= 8bp saw price
+  rise 24.7bp against 14.9bp collected), and since 2024 the PAYING side has tended to win on price over
+  1-8h. This bot's own record agrees (Dec 20 2026, 302 calls since Sep 2: carry longs collected +0.37%
+  of funding per 4h while price fell further, -1.13% net per call, t -2.6; carry shorts -0.33%). So the
+  note states that plainly; the extreme rate is a POSITIONING reading the model must still make a
+  direction case on. The hedged version was replayed on 45 days of KuCoin settlements (Dec 2026): about
+  +0.1-0.3% of notional per trade after four legs of fees, t ~1, one leg mismatch of -11%, so it was
+  not built.
 
   Settlements are NOT on one clock: KuCoin quotes the interval per contract (1h, 4h or 8h, shortened
   when funding is extreme), and ``funding_rate`` is the rate per settlement on that clock.
@@ -548,14 +554,13 @@ def funding_carry_setup(funding_rate, cost_pct, *, payments_to_cover: float = 2.
       f"PAID to hold, and the carry alone covers the round-trip cost in about "
       f"{payments:.1f} funding payment(s){clock}. Contracts settle on their OWN clock (1h, 4h or 8h, "
       "shortened when funding is extreme), so compare carries on the 8h equivalent, not the raw rate. "
-      "This is the one playbook that does not require the "
-      "direction call to be right — the transfer happens whichever way price moves — and an extreme rate "
-      "also marks crowded positioning on the opposite side. Declare setup_family='funding_carry' to take "
-      "it. MEASURED 2026-09-15: 3 of the first 4 such trades resolved at their bracket BEFORE any "
-      "settlement and collected zero funding — including the best winner (+1.81R, closed at target in "
-      "90min) — so what the family has actually been measuring is the POSITIONING half, not the "
-      "transfer. Treat the extreme rate as evidence of a crowded book that is prone to unwinding; if "
-      "you also want the carry, the position has to still be open at the settlement. It is scored in "
+      "This is still a DIRECTIONAL trade: you hold one leg with no hedge, the price move is usually far "
+      "larger than the transfer, and the side that pays funding is often the side price keeps favouring. "
+      "So the receiving side needs a direction case of its own (the crowded book actually starting to "
+      "unwind), and the funding only adds to a call that is right. Most such trades have resolved at "
+      "their bracket before any settlement and collected zero funding, so what this family measures is "
+      "the POSITIONING read, not the transfer. Declare setup_family='funding_carry' to take it; if you "
+      "also want the carry, the position has to still be open at the settlement. It is scored in "
       "signalEdge.by_family like every other playbook."
     ),
   }

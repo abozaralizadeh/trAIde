@@ -165,9 +165,9 @@ The bot does not run one strategy. Every entry declares which **playbook** (`set
 | `fade_extreme` | Fade a stretched move back toward value (RSI at a 30/70 extreme) | Yes |
 | `breakout` | Enter on a break of a range or level, expecting expansion | Yes |
 | `range_edge` | Buy support / sell resistance inside a defined range | Yes |
-| `funding_carry` | Take the side the funding transfer **pays**, on the contract's own settlement clock (1h, 4h or 8h) | **No** — the transfer happens whichever way price moves |
+| `funding_carry` | Take the side the funding transfer **pays**, on the contract's own settlement clock (1h, 4h or 8h) | **Yes**. One leg, no hedge, so the price move usually outweighs the transfer |
 
-`funding_carry` is the odd one out on purpose. Every other playbook is a *prediction*; funding is a *mechanical* transfer, and it is the best-documented edge in the perpetuals literature.
+`funding_carry` used to be sold as the one playbook that doesn't need the direction call to be right. That's only true of the HEDGED trade (long spot + short perp). The bot holds one leg, and on its own record carry longs collected +0.37% of funding per 4h and still lost -1.13% net per call, because the side paying funding is often the one price keeps favouring. Since Dec 20 2026 the prompt, the `fundingSetup` note and the order tool say so, and a test pins it. The evidence, and why the hedged version wasn't built, is in [docs/analysis/2026-12-20-why-it-is-not-making-money.md](docs/analysis/2026-12-20-why-it-is-not-making-money.md).
 
 #### How a playbook earns (or loses) its capital
 

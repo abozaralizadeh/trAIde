@@ -157,3 +157,43 @@ class TestSymmetricWording:
     src = self._src()
     assert "largest ABSOLUTE 24h" in src
     assert "in a bearish \"\n      \"BTC daily, 'losers'/'short'" not in src
+
+
+class TestFundingCarryIsDirectional:
+  """Dec 20 2026: the prompt, the analysis note and the order tool all told the model an unhedged carry
+  "does not require your direction call to be right". The bot holds ONE leg, so price moves swamp the
+  transfer: its carry longs collected +0.37% of funding per 4h and still lost -1.13% net per call (t -2.6,
+  302 carry calls since Sep 2), and a 670-contract study found the PAYING side has tended to win on price
+  since 2024. Carry was the most-traded family after the Sep rally on the strength of that sentence."""
+
+  OVERCLAIMS = (
+    "does not require your direction call to be right",
+    "does not require the direction call to be right",
+    "does not need the direction call to be right",
+    "the one MECHANICAL edge",
+    "transfer happens whichever way price moves",
+  )
+
+  def _model_facing(self):
+    import re
+    from src.regime import funding_carry_setup
+    joined = lambda src: re.sub(r'"\s*\n\s*"', "", src)   # undo Python's implicit string concatenation
+    note = funding_carry_setup(0.0020, 0.0014)["note"]
+    tools_src = (SRC / "tools.py").read_text()
+    start = tools_src.index('taking the side that is PAID by the funding transfer')
+    tool_doc = " ".join(tools_src[start:start + 1200].split())
+    agent_src = (SRC / "agent.py").read_text()
+    start = agent_src.index("FUNDING CARRY:")
+    prompt = joined(agent_src[start:start + 2600])
+    return {"note": note, "tool": tool_doc, "prompt": prompt}
+
+  def test_no_model_facing_text_calls_an_unhedged_carry_direction_free(self):
+    for where, text in self._model_facing().items():
+      for claim in self.OVERCLAIMS:
+        assert claim.lower() not in text.lower(), f"{where} still says: {claim}"
+
+  def test_each_says_it_is_directional_and_needs_its_own_case(self):
+    for where, text in self._model_facing().items():
+      low = text.lower()
+      assert "directional" in low, where
+      assert "direction case" in low, where

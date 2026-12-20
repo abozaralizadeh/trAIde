@@ -5377,10 +5377,11 @@ def build_tools(ctx: SimpleNamespace) -> SimpleNamespace:
     ALWAYS pass `setup_family` — which PLAYBOOK this trade belongs to. One of:
       "funding_carry" — taking the side that is PAID by the funding transfer at each settlement, on the
                         contract's own clock (futures.fundingIntervalHours: 1h, 4h or 8h). analyze_market_context
-                        reports futures.fundingSetup when the rate is extreme enough to matter. This
-                        is the ONLY playbook that does not need the direction call to be right: the
-                        transfer happens whichever way price moves, and an extreme rate also marks
-                        crowded positioning on the other side. Hold across at least one settlement.
+                        reports futures.fundingSetup when the rate is extreme enough to matter. It is
+                        still a DIRECTIONAL trade (one leg, no hedge): the price move is usually larger
+                        than the transfer and the paying side is often the one price favours, so it
+                        needs a direction case of its own (the crowded side starting to unwind). The
+                        funding only adds if the position is open at a settlement.
                         Because its payoff is not the trend continuing, it (and "macro_event") is also
                         the only way past the daily-exhaustion gate — but only when fundingSetup is
                         actually present and pays the side you are entering.

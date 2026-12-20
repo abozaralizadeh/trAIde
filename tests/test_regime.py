@@ -1033,7 +1033,7 @@ def test_combined_size_factor_already_uses_the_same_worst_signal_rule():
     assert combined_size_factor([0.6, 0.6, 0.6, 0.6, 0.6], floor=0.0) == pytest.approx(0.6)
 
 
-# ── Funding carry: the one edge that does not need the direction call to be right ──
+# ── Funding carry: a directional trade with a funding credit (one leg, no hedge) ──
 
 
 def test_funding_carry_picks_the_side_that_is_paid():
