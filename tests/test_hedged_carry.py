@@ -742,3 +742,38 @@ class TestBookWalk:
 
     t = _tracker(FakeFutures(tickers=[_fut(size=1)]), spot=BadSpot([_spot(size=0.05)]))
     assert t.step()["opened"] == []
+
+
+# ── both legs must price the same thing ─────────────────────────────────────
+
+class TestLegsPricedAlike:
+  """Dec 21 2026: KuCoin's TAC spot was cut off from the index its perp follows (+87%). The 'hedge' booked
+  +18.5% in 4 h and flipped the whole record positive."""
+
+  @pytest.mark.parametrize("mid,why", [(187.0, "price_gap"), (60.0, "price_gap"), (105.0, "open"), (96.0, "open")])
+  def test_a_detached_spot_market_is_never_opened(self, mid, why):
+    q = _q(fut={"bid": mid - 0.01, "ask": mid + 0.01})
+    assert hc.entry_check(q, NOW, payments_to_cover=10, notional=25)[1] == why
+
+  def test_the_scan_counts_it_and_never_lists_it_as_nearest(self):
+    state = hc.new_state(NOW)
+    hc.apply_scan(state, _quotes(fut={"bid": 186.99, "ask": 187.01}), NOW, payments_to_cover=10, notional=25,
+                  max_open=10, decide_window_sec=1200)
+    assert state["open"] == {} and state["lastScan"]["skipped"]["price_gap"] == 1
+    assert state["lastScan"]["nearest"] == []
+
+  def test_a_stored_one_is_set_aside_from_every_number(self):
+    good, bad = _closed_row(-1.0), _closed_row(18.5, adverse=50.0)
+    bad["entrySpotMid"], bad["entryPerpMid"] = 0.0002995, 0.000559
+    state = {**hc.new_state(NOW), "closed": [good, bad]}
+    rep = hc.report(state, mode="shadow", payments_to_cover=10, live_min_n=20, live_min_t=2, now=NOW)
+    assert (rep["closed"]["n"], rep["closed"]["notHedged"], rep["liveReview"]["n"]) == (1, 1, 1)
+    assert rep["closed"]["netPct"] == rep["closed"]["bestPct"] == pytest.approx(-1.0)
+    assert rep["survival"]["maxAdversePerpPct"] == pytest.approx(1.0) and len(rep["recent"]) == 1
+    assert "1 set aside" in hc.log_line(rep)
+    assert len(state["closed"]) == 2          # kept for audit
+
+  def test_legs_that_drift_apart_after_entry_stay_scored(self):
+    row = _closed_row(-11.0)
+    row["exitSpotMid"], row["exitPerpMid"] = 100.0, 150.0
+    assert hc.not_a_hedge(row) is False

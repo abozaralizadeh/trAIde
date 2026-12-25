@@ -1043,6 +1043,9 @@ checks the bar again at that cost. Closes walk the books the same way.
 
 **One entry rule, one exit rule.** Enter when the rate that just settled pays the pair's round trip within
 `HEDGED_CARRY_PAYMENTS_TO_COVER` settlements and the rate forming now isn't negative, cheapest to cover first.
+Spot and perp also have to be priced alike (mids within 10% at entry), or the legs don't hedge each other: on
+Dec 21 2026 KuCoin's TAC perp sat 87% above its own spot and the "hedge" booked +18.5% of price noise in 4 hours.
+Pairs opened before this check stay in memory but are left out of every number (`closed.notHedged` counts them).
 Positive funding only (the reverse pair needs borrowed spot). Exit at the last scan before a settlement whose
 forming rate is negative. No time stop, no take profit.
 

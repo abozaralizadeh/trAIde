@@ -26,7 +26,7 @@ One entry rule and one exit rule, mirroring the Dec 20 replay so the shadow test
 
 * ENTER when the rate that just settled covers the pair's estimated round trip (four fees + both spreads,
   read live per pair) within ``payments_to_cover`` settlements, and the rate now forming is not negative
-  (never open what the exit rule would close). Cheapest to cover first. Positive funding only: the reverse
+  (never open what the exit rule would close), and both legs are priced alike (within 10%, or it is no hedge). Cheapest to cover first. Positive funding only: the reverse
   pair needs borrowed spot, and only a few dozen alts are margin-borrowable on KuCoin. The bar is WIDE on
   purpose (10): the replay's ~3 assumed a fee-only round trip, and on Dec 20 2026 the extreme rates sat on
   thin books with 2-12% round trips, so a 3-settlement bar would record nothing and teach nothing.
@@ -70,6 +70,11 @@ _GIVE_UP_SEC = 6 * 3600      # a settlement the history never lists is written o
 _UNPRICED_SCANS = 4          # an open pair with no usable quotes this many scans in a row closes at its last marks
 _BOOK_WALKS_PER_SCAN = 4     # candidates per scan whose order books are read when the top level is too thin
 _LOG_SEC = 3600              # the hourly status line
+# A validity check, not a tuning knob: the two legs only hedge each other when they price the same thing. A
+# perp follows an index of several exchanges, and KuCoin's own spot can be cut off from it (Dec 21 2026: TAC
+# spot 0.00030 vs perp 0.00056, +87%; the 4 h pair booked +18.5% of pure price noise and turned the record
+# positive). Across 440 pairs on Dec 25 the median gap was 0.5% and the 95th percentile 4.7%.
+_MAX_ENTRY_GAP = 0.10
 _MATCH_SEC = 60              # a settlement in the history matches an expected one within this many seconds
 
 # Keys a published row may carry. The report is built field by field from these, never by copying a stored
@@ -208,6 +213,19 @@ def round_trip_cost(q: Dict[str, Any]) -> float:
   return 2.0 * (q["spotFee"] + q["perpFee"]) + spread
 
 
+def entry_gap(spot_mid: Any, perp_mid: Any) -> Optional[float]:
+  """How far the perp's mid is from the spot's, as a fraction of spot (None when either is unusable). Pure."""
+  s, p = _f(spot_mid), _f(perp_mid)
+  return p / s - 1.0 if s is not None and p is not None and s > 0 else None
+
+
+def not_a_hedge(row: Dict[str, Any]) -> bool:
+  """True when a stored pair OPENED with its legs further apart than ``_MAX_ENTRY_GAP``. Judged on the entry
+  only, never on the result: a pair whose legs drift apart later is a real loss and stays scored. Pure."""
+  gap = entry_gap(row.get("entrySpotMid"), row.get("entryPerpMid"))
+  return gap is not None and abs(gap) > _MAX_ENTRY_GAP
+
+
 def walk_book(levels: Any, qty: float) -> Optional[float]:
   """Average price of filling ``qty`` against book levels ``[[price, size], ...]`` (best first), or None
   when the levels run out first. Sizes in the book's own unit (base for spot, contracts for the perp). Pure."""
@@ -241,6 +259,7 @@ def entry_check(q: Dict[str, Any], now: float, *, payments_to_cover: float, noti
 
   Why-nots: ``no_rate``, ``below`` (the settled rate does not cover the round trip in
   ``payments_to_cover`` settlements), ``forming_negative`` (the next payment would go against the short),
+  ``price_gap`` (spot and perp are not priced alike, so the pair would not be a hedge),
   ``lot`` (one contract lot is more than this account's notional), ``depth`` (the top of a book is too thin
   and no ``book`` was given, or the books run out), ``depth_cost`` (filling it means walking the books, and
   at those prices the rate no longer covers the round trip). ``book`` is ``{spotAsks, spotBids, perpBids,
@@ -255,6 +274,9 @@ def entry_check(q: Dict[str, Any], now: float, *, payments_to_cover: float, noti
     return None, "below"
   if rate_now < 0:
     return None, "forming_negative"
+  gap = entry_gap((q["spotBid"] + q["spotAsk"]) / 2.0, (q["perpBid"] + q["perpAsk"]) / 2.0)
+  if gap is None or abs(gap) > _MAX_ENTRY_GAP:
+    return None, "price_gap"
   unit = q["multiplier"] * q["lotSize"]               # base units per lot
   lots = math.floor(float(notional) / (unit * q["spotAsk"]))
   if lots < 1:
@@ -440,7 +462,7 @@ def apply_scan(state: Dict[str, Any], quotes: Dict[str, Dict[str, Any]], now: fl
       book = book_for(fsym) if book_for is not None else None
       closed_now.append(close_pair(open_rows.pop(fsym), now, "funding_turned", book=book))
 
-  skipped = {"lot": 0, "depth": 0, "depth_cost": 0, "cap": 0, "forming_negative": 0}
+  skipped = {"lot": 0, "depth": 0, "depth_cost": 0, "cap": 0, "forming_negative": 0, "price_gap": 0}
   walks = 0
   opened: List[Dict[str, Any]] = []
   qualifying = 0
@@ -492,6 +514,9 @@ def nearest_pairs(quotes: Dict[str, Dict[str, Any]], n: int = NEAREST_ROWS) -> L
     rate = q.get("rateLast")
     if rate is None or rate <= 0:
       continue
+    gap = entry_gap((q["spotBid"] + q["spotAsk"]) / 2.0, (q["perpBid"] + q["perpAsk"]) / 2.0)
+    if gap is None or abs(gap) > _MAX_ENTRY_GAP:
+      continue                                         # never opened, so not what the shadow is waiting for
     cost = round_trip_cost(q)
     rows.append({
       "symbol": q.get("spot") or q.get("symbol"), "coverPayments": round(cost / rate, 2),
@@ -562,7 +587,10 @@ def report(state: Dict[str, Any], *, mode: str, payments_to_cover: float, live_m
   if mode == "off":
     return out
   state = state or {}
-  closed = [r for r in state.get("closed") or [] if isinstance(r, dict) and isinstance(r.get("parts"), dict)]
+  # Pairs opened before the price check existed stay in memory for audit, but they were never hedges, so no
+  # number below reads them; ``notHedged`` says how many were set aside.
+  closed_all = [r for r in state.get("closed") or [] if isinstance(r, dict) and isinstance(r.get("parts"), dict)]
+  closed = [r for r in closed_all if not not_a_hedge(r)]
   final = [r for r in closed if not r.get("due")]
   nets = [float(r["parts"]["netPct"]) for r in final]
   mean, t = _mean_t(nets)
@@ -578,11 +606,11 @@ def report(state: Dict[str, Any], *, mode: str, payments_to_cover: float, live_m
   out["rule"] = {
     "paymentsToCover": float(payments_to_cover),
     "entry": "the settled funding rate covers four taker fees plus both spreads within paymentsToCover "
-             "settlements, and the forming rate is not negative",
+             "settlements, the forming rate is not negative, and spot and perp are priced alike",
     "exit": "at the last scan before a settlement whose forming rate is negative",
   }
   out["closed"] = {
-    "n": len(final), "pending": len(closed) - len(final),
+    "n": len(final), "pending": len(closed) - len(final), "notHedged": len(closed_all) - len(closed),
     "netPct": _r(mean), "t": _r(t, 2),
     "win": _r(sum(1 for v in nets if v > 0) / len(nets), 3) if nets else None,
     "fundingPct": _avg("fundingPct"), "feesPct": _avg("feesPct"), "spreadPct": _avg("spreadPct"),
@@ -593,7 +621,7 @@ def report(state: Dict[str, Any], *, mode: str, payments_to_cover: float, live_m
     "annualizedInUsePct": _r(per_day * 365.0, 2) if per_day is not None else None,
     "reasons": {k: sum(1 for r in final if r.get("reason") == k) for k in sorted({str(r.get("reason")) for r in final})},
   }
-  open_rows = [r for r in (state.get("open") or {}).values() if isinstance(r, dict)]
+  open_rows = [r for r in (state.get("open") or {}).values() if isinstance(r, dict) and not not_a_hedge(r)]
   open_pub = sorted((_public_pair(r, now) for r in open_rows), key=lambda p: p["openTs"])
   unreal = [p["netPct"] for p in open_pub if p.get("netPct") is not None]
   out["open"] = {"n": len(open_pub), "netPct": _r(statistics.fmean(unreal)) if unreal else None, "pairs": open_pub}
@@ -673,6 +701,8 @@ def log_line(rep: Dict[str, Any]) -> str:
   else:
     scored = "no closed pairs yet"
   pending = f", {c.get('pending')} waiting for funding" if c.get("pending") else ""
+  if c.get("notHedged"):
+    pending += f", {c['notHedged']} set aside (legs not priced alike)"
   review = "READY for the owner's review" if lr.get("ready") else f"not ready (needs n>={lr.get('minN')} and t>={lr.get('minT')})"
   near = ((rep.get("lastScan") or {}).get("nearest") or [None])[0]
   bar = (rep.get("rule") or {}).get("paymentsToCover")
